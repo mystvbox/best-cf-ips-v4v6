@@ -1,0 +1,53 @@
+name: Scan CF IPs (hosted preview, IPv4 only)
+
+# 这个 workflow 只用于验证代码能否在 GitHub 官方 runner 上跑通。
+# 官方 runner 位于国外、没有 IPv6，结果不代表国内优选结果，所以它只上传 artifact，
+# 不会提交到仓库，也不会覆盖正式结果。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Scan IPv4 preview
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python src/scan.py \
+            --family v4 \
+            --v4-samples 1500 \
+            --counts 20,50 \
+            --enrich 120 \
+            --out-dir hosted-preview
+
+      - name: Warning
+        if: always()
+        run: |
+          echo "::warning::GitHub 官方 runner 位于国外且没有 IPv6，这里的结果只用于验证代码，不代表国内优选结果。"
+          {
+            echo "## ⚠️ 仅用于代码验证"
+            echo ""
+            echo "GitHub 官方 runner 位于国外且没有 IPv6。此 artifact 中的延迟和 colo 反映的是 runner 的出口，不是你的宽带线路。"
+            echo "正式结果请使用 self-hosted runner（scan.yml）。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: cf-ipv4-preview
+          path: hosted-preview/

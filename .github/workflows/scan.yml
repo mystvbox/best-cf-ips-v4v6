@@ -1,0 +1,94 @@
+name: Scan Cloudflare IPs (IPv4 + IPv6)
+
+on:
+  schedule:
+    # UTC 02:30 / 08:30 / 14:30 / 20:30 = 北京时间 10:30 / 16:30 / 22:30 / 04:30
+    - cron: "30 2,8,14,20 * * *"
+  workflow_dispatch:
+    inputs:
+      family:
+        description: "扫描类型"
+        type: choice
+        options:
+          - both
+          - v4
+          - v6
+        default: both
+      v4_samples:
+        description: "IPv4 候选 /24 数量（0 = 全部，约 5955 个）"
+        default: "0"
+      v6_samples:
+        description: "IPv6 候选地址数量"
+        default: "1500"
+
+concurrency:
+  group: cf-ip-scan
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    # 重要：GitHub 官方托管 runner 没有 IPv6，而且出口在国外，扫出来的结果
+    # 对国内线路没有参考价值。请在本机（或国内 VPS）安装 self-hosted runner，
+    # 并加上 cfscan 标签；安装脚本见 scripts/setup-self-hosted-runner.ps1。
+    runs-on: [self-hosted, Windows, X64, cfscan]
+    timeout-minutes: 90
+
+    steps:
+      # 前台 runner 和服务模式 runner 可能以不同用户运行，工作目录会触发
+      # git 的 dubious ownership 检查，先放行（仅影响 runner 本机）。
+      - name: Allow git safe directory
+        shell: powershell
+        continue-on-error: true
+        run: git config --global --add safe.directory "*"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache CloudflareSpeedTest
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: tools/cfst
+          key: cfst-${{ runner.os }}-v2.3.5
+
+      - name: Scan
+        shell: powershell
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          python src/scan.py `
+            --family "${{ inputs.family || 'both' }}" `
+            --v4-samples "${{ inputs.v4_samples || '0' }}" `
+            --v6-samples "${{ inputs.v6_samples || '1500' }}"
+
+      - name: Upload diagnostics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-diagnostics
+          path: work/scan-result.csv
+          if-no-files-found: ignore
+
+      - name: Commit results
+        shell: powershell
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add best-cf-ip*-scanned-top*.txt
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "No changes, skip commit"
+            exit 0
+          }
+          git commit -m "chore: update cf ips $(Get-Date -Format 'yyyy-MM-dd HH:mm') [skip ci]"
+          git push

@@ -1,0 +1,12 @@
+# 扫描产物与临时文件
+/work/
+/hosted-preview/
+__pycache__/
+*.pyc
+
+# 自动下载的 CloudflareSpeedTest（由 Actions 缓存或脚本自动下载）
+/tools/cfst/*
+!/tools/cfst/.gitkeep
+
+# 本地临时测试文件
+/tmp_*
