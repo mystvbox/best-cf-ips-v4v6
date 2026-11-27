@@ -55,6 +55,25 @@ USER_AGENT = (
 )
 DEFAULT_COUNTS = (20, 50, 100, 200, 400)
 
+# TLS 排序时的 colo 偏好：亚洲节点优先，美西次之，其他更后。
+# 惩罚值不是硬门槛，只是让“TLS 略慢但落地 HKG/SIN”的 IP 有机会排到前面。
+ASIA_COLOS = {
+    "HKG", "SIN", "NRT", "KIX", "ICN", "TPE", "KHH",
+    "BKK", "KUL", "SGN", "MNL", "HGH", "PVG", "PEK",
+}
+US_WEST_COLOS = {"LAX", "SJC", "SEA", "SFO", "PDX"}
+
+
+def colo_penalty(colo: str) -> float:
+    colo = (colo or "").upper()
+    if colo in ASIA_COLOS:
+        return 0.0
+    if colo in US_WEST_COLOS:
+        return 80.0
+    if colo:
+        return 150.0
+    return 120.0
+
 # 官方 colo 数据加载失败时的最小兜底
 FALLBACK_COLOS = {
     "SIN": "SG", "HKG": "HK", "NRT": "JP", "KIX": "JP", "ICN": "KR",
@@ -416,8 +435,13 @@ def load_colo_map():
 
 
 def fetch_colo(ip: str, timeout: float):
-    """返回该 IP 当前被调度到的 Cloudflare 边缘 colo（如 LAX/SIN/HKG）。"""
+    """返回 (colo, TLS 握手+HTTP 响应耗时)。
+
+    colo 如 LAX/SIN/HKG；耗时只在 443/TLS 成功时记录，用于按真实
+    TLS 体验排序（TCPing 快的 IP 不一定 TLS 更快）。
+    """
     for use_tls, port in ((True, 443), (False, 80)):
+        started = time.perf_counter()
         try:
             raw = socket.create_connection((ip, port), timeout=timeout)
             try:
@@ -449,16 +473,17 @@ def fetch_colo(ip: str, timeout: float):
                 if use_tls:
                     raw.close()
             text = buf.decode("utf-8", "replace")
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 1) if use_tls else None
             match = re.search(r"(?:^|\n)colo=([A-Za-z0-9]{3,4})\s*(?:\n|$)", text)
             if match:
-                return match.group(1).upper()
+                return match.group(1).upper(), elapsed_ms
             match = re.search(r"(?im)^cf-ray:\s*[0-9a-f]+-([A-Z]{3})\s*$", text)
             if match:
-                return match.group(1).upper()
+                return match.group(1).upper(), elapsed_ms
         except Exception:
             pass
         time.sleep(0.15)
-    return None
+    return None, None
 
 
 def enrich(rows, need: int, workers: int, timeout: float, colo_map):
@@ -472,21 +497,39 @@ def enrich(rows, need: int, workers: int, timeout: float, colo_map):
             futures = [(row, executor.submit(fetch_colo, row["ip"], timeout)) for row in batch]
             for row, future in futures:
                 try:
-                    colo = future.result()
+                    result = future.result()
                 except Exception:
-                    colo = None
+                    result = (None, None)
+                colo, tls_ms = result if result else (None, None)
                 if not colo:
                     failed += 1
                     continue
                 item = dict(row)
                 item["colo"] = colo
                 item["country"] = colo_map.get(colo, "XX")
+                item["tls_ms"] = tls_ms
                 good.append(item)
         log("边缘 colo 识别进度: {}/{}（失败 {}）".format(len(good), need, failed))
         if failed > max(50, need) and len(good) < need // 2:
             raise RuntimeError(
                 "colo 识别失败率过高，请检查本机能否访问 {}:443".format(TRACE_HOST)
             )
+
+    # TCPing 只测 SYN-ACK；真正影响 edgetunnel 的是 TLS 握手 + HTTP 首包。
+    # 这里用 colo 探测时顺带测到的耗时排序，避免“TCPing 快但 TLS 慢”的 IP 占据头部。
+    def sort_key(item):
+        tls_ms = item.get("tls_ms")
+        if tls_ms is None:
+            return (1, 99999.0, 99999.0, item.get("delay", 99999.0), item.get("loss", 1.0))
+        return (
+            0,
+            tls_ms + colo_penalty(item.get("colo", "")),
+            tls_ms,
+            item.get("delay", 99999.0),
+            item.get("loss", 1.0),
+        )
+
+    good.sort(key=sort_key)
     return good[:need]
 
 
@@ -543,7 +586,14 @@ def write_outputs(out_dir: Path, counts, v4_entries, v6_entries, ports, timestam
             )
             written.append(path)
 
-    merged = sorted(v4_entries + v6_entries, key=lambda item: (item["delay"], item["loss"]))
+    # 混合文件按 v4/v6 交替，保证订阅里两种协议都有；
+    # 各自内部已经按 TLS + colo 偏好排序。
+    merged = []
+    for index in range(max(len(v4_entries), len(v6_entries))):
+        if index < len(v4_entries):
+            merged.append(v4_entries[index])
+        if index < len(v6_entries):
+            merged.append(v6_entries[index])
     if merged:
         for n in counts:
             subset = merged[:n]
@@ -560,17 +610,37 @@ def write_outputs(out_dir: Path, counts, v4_entries, v6_entries, ports, timestam
     return written
 
 
+def write_seed(seed_dir: Path, counts, v4_entries, v6_entries, ports, timestamp):
+    """把本机实测结果保存为种子，供纯托管模式优先使用。"""
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    limit = max(counts)
+    written = []
+    for version, entries in ((4, v4_entries), (6, v6_entries)):
+        if not entries:
+            continue
+        subset = entries[:limit]
+        path = seed_dir / "local-v{}.txt".format(version)
+        write_tier(
+            path,
+            "# {} best cf ipv{} ips scanned at {}".format(len(subset), version, timestamp),
+            subset,
+            ports,
+        )
+        written.append(path)
+    return written
+
+
 def write_diagnostics(work_dir: Path, v4_entries, v6_entries):
     path = work_dir / "scan-result.csv"
     with path.open("w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.writer(fh)
-        writer.writerow(["family", "ip", "delay_ms", "loss", "colo", "country"])
+        writer.writerow(["family", "ip", "delay_ms", "tls_ms", "loss", "colo", "country"])
         for family, entries in (("v4", v4_entries), ("v6", v6_entries)):
             for item in entries:
                 writer.writerow([
                     family, item["ip"], "{:.2f}".format(item["delay"]),
-                    "{:.2f}".format(item["loss"]), item.get("colo", ""),
-                    item.get("country", ""),
+                    item.get("tls_ms", ""), "{:.2f}".format(item["loss"]),
+                    item.get("colo", ""), item.get("country", ""),
                 ])
     log("诊断结果: {}".format(path))
 
@@ -597,6 +667,10 @@ def parse_args(argv=None):
     parser.add_argument("--colo-timeout", type=float, default=3.0, help="单次 colo 请求超时秒数")
     parser.add_argument("--out-dir", default=str(ROOT), help="输出目录（默认仓库根目录）")
     parser.add_argument("--work-dir", default=str(ROOT / "work"), help="临时文件目录")
+    parser.add_argument("--update-seed", action="store_true",
+                        help="把本次本机扫描结果写入 seed/，供纯托管模式优先使用")
+    parser.add_argument("--seed-dir", default=str(ROOT / "seed"),
+                        help="种子目录（默认 seed/）")
     parser.add_argument("--cfst", default=os.environ.get("CFST_BIN", ""),
                         help="CFST 可执行文件路径，默认自动查找/下载")
     parser.add_argument("--cfst-version", default=CFST_VERSION)
@@ -690,6 +764,9 @@ def main(argv=None):
     write_diagnostics(work_dir, v4_entries, v6_entries)
     written = write_outputs(out_dir, args.counts, v4_entries, v6_entries,
                             args.ports, timestamp)
+    if args.update_seed:
+        written += write_seed(Path(args.seed_dir).expanduser().resolve(), args.counts,
+                              v4_entries, v6_entries, args.ports, timestamp)
 
     print()
     print("扫描完成：IPv4 {} 条，IPv6 {} 条，共写入 {} 个文件".format(
@@ -698,8 +775,10 @@ def main(argv=None):
     for family, entries in (("IPv4", v4_entries), ("IPv6", v6_entries)):
         if entries:
             top = entries[0]
-            print("  {} 最快: {} {:.2f}ms #{} {}".format(
-                family, top["ip"], top["delay"], top["country"],
+            tls_ms = top.get("tls_ms")
+            timing = "{:.0f}ms TLS".format(tls_ms) if tls_ms is not None else "{:.0f}ms TCP".format(top["delay"])
+            print("  {} 首选: {} {} #{} {}".format(
+                family, top["ip"], timing, top["country"],
                 flag_emoji(top["country"])
             ))
     return 0

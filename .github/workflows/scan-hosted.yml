@@ -1,53 +1,132 @@
-name: Scan CF IPs (hosted preview, IPv4 only)
+name: Update CF IPs (hosted)
 
-# 这个 workflow 只用于验证代码能否在 GitHub 官方 runner 上跑通。
-# 官方 runner 位于国外、没有 IPv6，结果不代表国内优选结果，所以它只上传 artifact，
-# 不会提交到仓库，也不会覆盖正式结果。
+# 纯托管模式：不需要自己的电脑或 VPS。
+#
+# GitHub 官方 runner 在境外、没有 IPv6，所以这里不在 runner 上盲扫，而是：
+#   1. 抓取国内电信/联通/移动/多线实测过的候选（WeTest、4ce、HostMonit、联通源）；
+#   2. 用 Cloudflare 官方网段过滤掉反代 IP；
+#   3. 在 runner 上做 IPv4 TCP+TLS+HTTP 可达性复验（只淘汰死 IP，不用 runner 延迟排序）；
+#   4. 用 seed/ 里保存的本机实测结果占据榜单头部，保留“本机效果”；
+#   5. 用 Globalping 中国电信/联通/移动探针复测头部候选，生成分运营商 verified 订阅；
+#   6. 提交 top20/50/100/200/400、分线路、verified/china-*、all/fast/stable 等文件。
+#
+# 想刷新“本机效果”，在本机跑一次 `python src/scan.py --update-seed` 即可。
 
 on:
+  schedule:
+    # UTC 02:30 / 08:30 / 14:30 / 20:30 = 北京时间 10:30 / 16:30 / 22:30 / 04:30
+    - cron: "30 2,8,14,20 * * *"
   workflow_dispatch:
+    inputs:
+      carrier:
+        description: "优先线路"
+        type: choice
+        options:
+          - auto
+          - cu
+          - ct
+          - cm
+          - all
+        default: auto
+      counts:
+        description: "输出档位（逗号分隔）"
+        default: "20,50,100,200,400"
+      seed_priority:
+        description: "每个协议保留多少个本机种子结果"
+        default: "20"
+      no_validate:
+        description: "跳过 runner 可达性复验（不建议）"
+        type: boolean
+        default: false
+
+concurrency:
+  group: cf-ip-update
+  cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  preview:
+  update:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Scan IPv4 preview
+      - name: Run unit tests
         env:
           PYTHONIOENCODING: utf-8
-        run: |
-          python src/scan.py \
-            --family v4 \
-            --v4-samples 1500 \
-            --counts 20,50 \
-            --enrich 120 \
-            --out-dir hosted-preview
+        run: python -m unittest discover -s tests -v
 
-      - name: Warning
+      - name: Generate lists
+        env:
+          PYTHONIOENCODING: utf-8
+          # 可选：在仓库 Settings -> Secrets 里配置，免费额度从 250/h 提升。
+          GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}
+          CHINA_PROBE_BUDGET: "24"
+          CHINA_IPV6_PROBE_BUDGET: "8"
+        run: |
+          python src/hosted_scan.py \
+            --carrier "${{ inputs.carrier || 'auto' }}" \
+            --counts "${{ inputs.counts || '20,50,100,200,400' }}" \
+            --seed-priority "${{ inputs.seed_priority || '20' }}" \
+            ${{ inputs.no_validate && '--no-validate' || '' }}
+
+      - name: Validate output
+        run: python scripts/validate_outputs.py
+
+      - name: Upload diagnostics
         if: always()
-        run: |
-          echo "::warning::GitHub 官方 runner 位于国外且没有 IPv6，这里的结果只用于验证代码，不代表国内优选结果。"
-          {
-            echo "## ⚠️ 仅用于代码验证"
-            echo ""
-            echo "GitHub 官方 runner 位于国外且没有 IPv6。此 artifact 中的延迟和 colo 反映的是 runner 的出口，不是你的宽带线路。"
-            echo "正式结果请使用 self-hosted runner（scan.yml）。"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload preview
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: cf-ipv4-preview
-          path: hosted-preview/
+          name: hosted-diagnostics
+          path: |
+            output/
+            state/
+            best-cf-ip*-scanned-top*.txt
+            best-cf-ip-verified-*.txt
+            china-*.txt
+            all.txt
+            fast.txt
+            stable.txt
+          if-no-files-found: ignore
+
+      - name: Commit results
+        run: |
+          mkdir -p state
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add best-cf-ip*-scanned-top*.txt best-cf-ip-verified-*.txt china-*.txt all.txt fast.txt stable.txt seed/ state/
+          if git diff --cached --quiet; then
+            echo "No changes, skip commit"
+            exit 0
+          fi
+          git commit -m "chore: update cf ips $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M') [skip ci]"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## Cloudflare 优选 IP（纯托管）"
+            echo ""
+            echo "- 更新时间：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M %Z')"
+            echo "- 优先线路：${{ inputs.carrier || 'auto' }}"
+            echo "- 本机种子：每个协议前 ${{ inputs.seed_priority || '20' }} 个"
+            echo '- 国内实测：Globalping 电信/联通/移动探针，每运营商 >=2 探针且 RTT <=300ms'
+            echo '- 输出：best-cf-ip*-scanned-top{20,50,100,200,400}.txt、best-cf-ip-verified-*.txt、china-{cu,ct,cm,cu-cm}.txt、all.txt / fast.txt / stable.txt'
+            echo ""
+            echo "> 延迟和 colo 来自国内多线实测源 + Globalping 中国探针；GitHub runner 只做 IPv4 可达性复验。"
+            echo '> 想更新“本机效果”，在本机运行 python src/scan.py --update-seed。'
+          } >> "$GITHUB_STEP_SUMMARY"

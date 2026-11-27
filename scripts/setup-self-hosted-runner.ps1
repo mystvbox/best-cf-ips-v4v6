@@ -1,13 +1,14 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    在本机安装 GitHub Actions self-hosted runner，用于定时扫描 Cloudflare 优选 IP。
+    在本机安装 GitHub Actions self-hosted runner，用于手动刷新本机实测种子。
 
 .DESCRIPTION
-    为什么需要 self-hosted runner：
+    纯托管模式（scan-hosted.yml）不需要这个 runner；只有想重新测量
+    “你家宽带 -> Cloudflare”的真实延迟/colo、刷新 seed/ 时才需要：
       - GitHub 官方托管 runner 没有 IPv6 出口，无法扫描 IPv6；
       - 官方 runner 位于国外，扫出来的延迟/colo 对国内宽带没有参考价值。
-    因此正式扫描必须跑在国内的机器上（本脚本默认安装到当前 Windows 用户目录）。
+    本脚本默认安装到当前 Windows 用户目录。
 
     脚本会：
       1. 检查/尝试安装 Git；

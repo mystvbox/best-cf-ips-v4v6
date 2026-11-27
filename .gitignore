@@ -1,6 +1,7 @@
 # 扫描产物与临时文件
 /work/
 /hosted-preview/
+/output/
 __pycache__/
 *.pyc
 

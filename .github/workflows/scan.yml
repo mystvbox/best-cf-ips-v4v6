@@ -1,9 +1,12 @@
-name: Scan Cloudflare IPs (IPv4 + IPv6)
+name: Refresh local seed (self-hosted, optional)
+
+# 可选：在本机（国内宽带）做一次真实扫描，刷新 seed/ 里的“本机效果”。
+# 纯托管模式不依赖这个 workflow；只有想更新本机实测种子时才手动运行。
+#
+# 前提：已按 README 安装 self-hosted runner，并带有 cfscan 标签。
+# 如果没装 runner，这个任务会一直排队——这是预期行为，请改用 hosted workflow。
 
 on:
-  schedule:
-    # UTC 02:30 / 08:30 / 14:30 / 20:30 = 北京时间 10:30 / 16:30 / 22:30 / 04:30
-    - cron: "30 2,8,14,20 * * *"
   workflow_dispatch:
     inputs:
       family:
@@ -22,7 +25,7 @@ on:
         default: "1500"
 
 concurrency:
-  group: cf-ip-scan
+  group: cf-ip-local-refresh
   cancel-in-progress: false
 
 permissions:
@@ -30,9 +33,6 @@ permissions:
 
 jobs:
   scan:
-    # 重要：GitHub 官方托管 runner 没有 IPv6，而且出口在国外，扫出来的结果
-    # 对国内线路没有参考价值。请在本机（或国内 VPS）安装 self-hosted runner，
-    # 并加上 cfscan 标签；安装脚本见 scripts/setup-self-hosted-runner.ps1。
     runs-on: [self-hosted, Windows, X64, cfscan]
     timeout-minutes: 90
 
@@ -59,7 +59,7 @@ jobs:
           path: tools/cfst
           key: cfst-${{ runner.os }}-v2.3.5
 
-      - name: Scan
+      - name: Scan and refresh seed
         shell: powershell
         env:
           PYTHONIOENCODING: utf-8
@@ -68,27 +68,33 @@ jobs:
           python src/scan.py `
             --family "${{ inputs.family || 'both' }}" `
             --v4-samples "${{ inputs.v4_samples || '0' }}" `
-            --v6-samples "${{ inputs.v6_samples || '1500' }}"
+            --v6-samples "${{ inputs.v6_samples || '1500' }}" `
+            --update-seed
+
+      - name: Validate output
+        shell: powershell
+        run: python scripts/validate_outputs.py
 
       - name: Upload diagnostics
         if: always()
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: scan-diagnostics
+          name: local-scan-diagnostics
           path: work/scan-result.csv
           if-no-files-found: ignore
 
-      - name: Commit results
+      - name: Commit results and seed
         shell: powershell
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add best-cf-ip*-scanned-top*.txt
+          git add best-cf-ip*-scanned-top*.txt seed/
           git diff --cached --quiet
           if ($LASTEXITCODE -eq 0) {
             Write-Host "No changes, skip commit"
             exit 0
           }
-          git commit -m "chore: update cf ips $(Get-Date -Format 'yyyy-MM-dd HH:mm') [skip ci]"
+          git commit -m "chore: refresh local seed $(Get-Date -Format 'yyyy-MM-dd HH:mm') [skip ci]"
+          git pull --rebase origin "${{ github.ref_name }}"
           git push

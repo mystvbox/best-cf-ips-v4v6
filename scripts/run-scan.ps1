@@ -49,9 +49,10 @@ else {
         "--v4-samples", "0",
         "--v6-samples", "1500",
         "--counts", "20,50,100,200,400",
-        "--enrich", "500"
+        "--enrich", "500",
+        "--update-seed"
     )
-    Write-Host "完整模式：全部 IPv4 /24（约 5955 个）+ IPv6 1500 个地址，输出 top20~400" -ForegroundColor Cyan
+    Write-Host "完整模式：全部 IPv4 /24（约 5955 个）+ IPv6 1500 个地址，输出 top20~400，并刷新 seed/ 本机种子" -ForegroundColor Cyan
 }
 
 & $Python @scanArgs
@@ -61,7 +62,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if ($Commit) {
-    git add best-cf-ip*-scanned-top*.txt
+    git add best-cf-ip*-scanned-top*.txt seed/
     git diff --cached --quiet
     if ($LASTEXITCODE -eq 0) {
         Write-Host "结果没有变化，无需提交。" -ForegroundColor Yellow
@@ -75,7 +76,7 @@ if ($Commit) {
 else {
     Write-Host ""
     Write-Host "完成。确认无误后可执行：" -ForegroundColor Cyan
-    Write-Host "  git add best-cf-ip*-scanned-top*.txt"
-    Write-Host "  git commit -m `"chore: update cf ips`""
+    Write-Host "  git add best-cf-ip*-scanned-top*.txt seed/"
+    Write-Host "  git commit -m `"chore: update cf ips and local seed`""
     Write-Host "  git push"
 }

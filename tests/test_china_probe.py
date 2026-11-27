@@ -1,0 +1,140 @@
+"""china_probe 的离线单元测试（不访问 Globalping）。"""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import china_probe as cp  # noqa: E402
+
+
+def probe_item(
+    *,
+    asn=4134,
+    status_code=200,
+    body="fl=123abc\ncolo=HKG\n",
+    tcp=100.0,
+    cf_ray="a6112e75-HKG",
+    result_status="finished",
+    country="CN",
+    network="Chinanet",
+):
+    return {
+        "probe": {
+            "asn": asn,
+            "country": country,
+            "region": "Eastern Asia",
+            "city": "Test",
+            "network": network,
+            "latitude": 23.0,
+            "longitude": 113.0,
+        },
+        "result": {
+            "status": result_status,
+            "statusCode": status_code,
+            "rawBody": body,
+            "timings": {"tcp": tcp, "total": tcp + 100},
+            "headers": {"cf-ray": cf_ray},
+        },
+    }
+
+
+def sample(probe_key, rtt, ok=True, colo="HKG", at="2026-11-27T00:00:00+00:00"):
+    return {
+        "probe_key": probe_key,
+        "ok": ok,
+        "rtt_ms": rtt,
+        "colo": colo,
+        "at": at,
+    }
+
+
+class ParseProbeResultTest(unittest.TestCase):
+    def test_success_trace(self):
+        parsed = cp.parse_probe_result(probe_item())
+        self.assertEqual(parsed["isp"], "CT")
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["rtt_ms"], 100.0)
+        self.assertEqual(parsed["colo"], "HKG")
+        self.assertEqual(parsed["status_code"], 200)
+
+    def test_403_uses_cf_ray_colo_but_is_not_ok(self):
+        parsed = cp.parse_probe_result(
+            probe_item(
+                status_code=403,
+                body="error code: 1034\n",
+                tcp=60.0,
+                cf_ray="a6112e75-SIN",
+            )
+        )
+        self.assertFalse(parsed["ok"])
+        self.assertIsNone(parsed["rtt_ms"])
+        self.assertEqual(parsed["colo"], "SIN")
+        self.assertEqual(parsed["status_code"], 403)
+
+    def test_non_china_probe_is_ignored(self):
+        self.assertIsNone(cp.parse_probe_result(
+            probe_item(asn=13335, country="US", network="Cloudflare")
+        ))
+
+
+class CarrierStatusTest(unittest.TestCase):
+    def test_two_successful_probes_qualify(self):
+        status = cp.carrier_status([sample("a", 100), sample("b", 200)])
+        self.assertTrue(status["qualified"])
+        self.assertEqual(status["rtt_ms"], 150.0)
+        self.assertEqual(status["success_probe_count"], 2)
+
+    def test_one_probe_is_not_enough(self):
+        status = cp.carrier_status([sample("a", 100)])
+        self.assertFalse(status["qualified"])
+
+    def test_high_rtt_is_rejected(self):
+        status = cp.carrier_status([sample("a", 350), sample("b", 360)])
+        self.assertFalse(status["qualified"])
+
+    def test_latest_failure_invalidates_old_success(self):
+        samples = [
+            sample("a", 100, ok=True, at="2026-11-27T00:00:00+00:00"),
+            sample("b", 120, ok=True, at="2026-11-27T00:00:00+00:00"),
+            sample("a", None, ok=False, at="2026-11-27T01:00:00+00:00"),
+        ]
+        status = cp.carrier_status(samples)
+        self.assertFalse(status["qualified"])
+        self.assertEqual(status["success_probe_count"], 1)
+
+
+class SelectionTest(unittest.TestCase):
+    def test_seed_top20_then_fresh_sources(self):
+        rows = []
+        for order in range(30):
+            rows.append({"ip": "10.0.0.{}".format(order), "seed_order": order,
+                         "source_rank": 0, "latency": None})
+        for index in range(5):
+            rows.append({"ip": "10.0.1.{}".format(index), "source_rank": 1,
+                         "latency": 50.0})
+        targets = cp._select_targets(rows, [], 22)
+        self.assertEqual(len(targets), 22)
+        self.assertEqual([row["seed_order"] for row in targets[:20]], list(range(20)))
+        self.assertTrue(all(row.get("seed_order") is None for row in targets[20:]))
+
+    def test_compact_keeps_latest_per_probe(self):
+        records = [
+            sample("a", 100, at="2026-11-27T00:00:00+00:00"),
+            sample("a", 90, at="2026-11-27T01:00:00+00:00"),
+            sample("b", 120, at="2026-11-27T00:00:00+00:00"),
+        ]
+        for index, record in enumerate(records):
+            record["ip"] = "1.1.1.1"
+            record["isp"] = "CT"
+        compacted = cp._compact_records(records)
+        self.assertEqual(len(compacted), 2)
+        latest = [row for row in compacted if row["probe_key"] == "a"][0]
+        self.assertEqual(latest["rtt_ms"], 90)
+
+
+if __name__ == "__main__":
+    unittest.main()
