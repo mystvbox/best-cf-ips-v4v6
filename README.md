@@ -4,7 +4,9 @@
 
 ## 订阅地址
 
-每个地址都是独立代码块，点右上角的复制按钮即可，然后填入 edgetunnel / cfnew 的优选 IP 来源。
+网页版订阅面板（每条地址带复制按钮，需先启用 Pages，见下方部署）：https://mystvbox.github.io/best-cf-ips-v4v6/
+
+每个地址也是独立代码块，点右上角的复制按钮即可，然后填入 edgetunnel / cfnew 的优选 IP 来源。
 
 **主订阅：IPv4 + IPv6 混合**
 
@@ -75,14 +77,15 @@ https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-to
 
 1. 把仓库上传到 GitHub，默认分支 `main`，建议公开（私有仓库 raw 需要 token）。
 2. 打开 `Actions`，启用 workflow，运行 `Update CF IPs (hosted)`。
-3. 等运行完成，订阅地址即可使用。
+3. 可选：`Settings` → `Pages` → Source 选 `Deploy from a branch`，分支 `main`、目录 `/docs`，保存后即可使用网页版订阅面板。
+4. 等运行完成，订阅地址即可使用。
 
 可选：在 `Settings` → `Secrets and variables` → `Actions` 添加 `GLOBALPING_TOKEN`（[Dashboard](https://dash.globalping.io/)），提高 Globalping 额度。不添加也能跑，匿名额度 250 次/小时。
 
 ## 本地运行
 
 ```powershell
-python src/hosted_scan.py --carrier auto --counts 20,50,100,200,400
+python src/hosted_scan.py --carrier auto --counts 20,50,100
 ```
 
 常用参数：
@@ -90,7 +93,7 @@ python src/hosted_scan.py --carrier auto --counts 20,50,100,200,400
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `--carrier` | `auto` | `auto` / `cu` / `ct` / `cm` / `all` |
-| `--counts` | `20,50,100,200,400` | 输出档位 |
+| `--counts` | `20,50,100` | 输出档位 |
 | `--seed-priority` | `20` | 每个协议保留的 seed 数量 |
 | `--no-validate` | 关闭 | 跳过 IPv4 可达性复验 |
 | `--no-china-probe` | 关闭 | 跳过 Globalping 实测 |

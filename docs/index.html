@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Best CF IPs · 订阅地址</title>
+  <style>
+    :root {
+      --bg: #f5f7fb;
+      --fg: #0f172a;
+      --muted: #64748b;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --code-bg: #f8fafc;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --ok: #16a34a;
+      --shadow: 0 10px 30px rgba(15, 23, 42, .06);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1220;
+        --fg: #e2e8f0;
+        --muted: #94a3b8;
+        --card: #111a2c;
+        --border: #1e293b;
+        --code-bg: #0b1424;
+        --accent: #3b82f6;
+        --accent-hover: #60a5fa;
+        --ok: #22c55e;
+        --shadow: 0 10px 30px rgba(0, 0, 0, .25);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    html { -webkit-text-size-adjust: 100%; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(900px 400px at 50% -10%, rgba(37, 99, 235, .12), transparent 70%),
+        var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      line-height: 1.6;
+    }
+
+    main {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 48px 20px 64px;
+    }
+
+    header { text-align: center; }
+
+    .eyebrow {
+      display: inline-block;
+      padding: 3px 10px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: .12em;
+    }
+
+    h1 {
+      margin: 14px 0 4px;
+      font-size: clamp(30px, 6vw, 44px);
+      line-height: 1.15;
+      letter-spacing: -.02em;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 15px;
+    }
+
+    .hint {
+      margin: 14px auto 0;
+      max-width: 560px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .updated {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      margin: 14px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 0 4px rgba(22, 163, 74, .12);
+    }
+
+    section { margin-top: 34px; }
+
+    h2 {
+      margin: 0 0 10px;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: .04em;
+      color: var(--muted);
+      text-transform: uppercase;
+    }
+
+    .card {
+      margin-top: 10px;
+      padding: 14px 16px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--card);
+      box-shadow: var(--shadow);
+    }
+
+    .card-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 9px;
+    }
+
+    .card-title {
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .tag {
+      flex: none;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--code-bg);
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .url-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    code {
+      flex: 1;
+      min-width: 0;
+      padding: 9px 11px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--code-bg);
+      color: var(--fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 12.5px;
+      line-height: 1.5;
+      white-space: nowrap;
+      overflow-x: auto;
+      cursor: text;
+    }
+
+    .copy {
+      flex: none;
+      min-width: 74px;
+      padding: 9px 14px;
+      border: 1px solid var(--accent);
+      border-radius: 8px;
+      background: var(--accent);
+      color: #fff;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background .15s ease, border-color .15s ease, transform .1s ease;
+    }
+
+    .copy:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .copy:active { transform: translateY(1px); }
+
+    .copy:focus-visible {
+      outline: 3px solid rgba(37, 99, 235, .35);
+      outline-offset: 2px;
+    }
+
+    .copy.copied {
+      background: var(--ok);
+      border-color: var(--ok);
+    }
+
+    .notes {
+      padding: 16px 18px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--card);
+    }
+
+    .notes h2 { margin-bottom: 8px; }
+
+    .notes ul {
+      margin: 0;
+      padding-left: 20px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .notes li + li { margin-top: 6px; }
+
+    .notes code {
+      padding: 1px 5px;
+      border: 0;
+      background: var(--code-bg);
+      font-size: 12px;
+      white-space: normal;
+      overflow: visible;
+      cursor: default;
+    }
+
+    footer {
+      margin-top: 40px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12px;
+      text-align: center;
+    }
+
+    footer a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    footer a:hover { text-decoration: underline; }
+
+    @media (max-width: 640px) {
+      main { padding-top: 34px; }
+
+      .card-head {
+        align-items: flex-start;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .url-row {
+        flex-direction: column;
+        align-items: stretch;
+      }
+
+      code {
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+
+      .copy { width: 100%; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .copy { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="eyebrow">CLOUDFLARE · AUTO UPDATE</div>
+      <h1>Best CF IPs</h1>
+      <p class="subtitle">IPv4 + IPv6 优选订阅 · 每 6 小时自动更新</p>
+      <p class="hint">点地址后面的「复制」，粘贴到 edgetunnel / cfnew 的优选 IP 来源即可。</p>
+      <p class="updated"><span class="dot" aria-hidden="true"></span><span id="updated">最后更新：读取中…</span></p>
+    </header>
+
+    <section aria-labelledby="main-title">
+      <h2 id="main-title">主订阅</h2>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="card-title">IPv4 + IPv6 混合</span>
+          <span class="tag">推荐 · top20</span>
+        </div>
+        <div class="url-row">
+          <code>https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ip-scanned-top20.txt</code>
+          <button type="button" class="copy">复制</button>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="card-title">IPv4 + IPv6 混合</span>
+          <span class="tag">更多候选 · top50</span>
+        </div>
+        <div class="url-row">
+          <code>https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ip-scanned-top50.txt</code>
+          <button type="button" class="copy">复制</button>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="card-title">IPv4 + IPv6 混合</span>
+          <span class="tag">更多候选 · top100</span>
+        </div>
+        <div class="url-row">
+          <code>https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ip-scanned-top100.txt</code>
+          <button type="button" class="copy">复制</button>
+        </div>
+      </article>
+    </section>
+
+    <section aria-labelledby="carrier-title">
+      <h2 id="carrier-title">分运营商实测</h2>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="card-title">联通实测合格</span>
+          <span class="tag">CU · 优先</span>
+        </div>
+        <div class="url-row">
+          <code>https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/china-cu.txt</code>
+          <button type="button" class="copy">复制</button>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="card-title">电信实测合格</span>
+          <span class="tag">CT</span>
+        </div>
+        <div class="url-row">
+          <code>https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/china-ct.txt</code>
+          <button type="button" class="copy">复制</button>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="card-title">移动实测合格</span>
+          <span class="tag">CM</span>
+        </div>
+        <div class="url-row">
+          <code>https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/china-cm.txt</code>
+          <button type="button" class="copy">复制</button>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="card-title">任意运营商实测合格</span>
+          <span class="tag">ALL · v4+v6</span>
+        </div>
+        <div class="url-row">
+          <code>https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/china-all.txt</code>
+          <button type="button" class="copy">复制</button>
+        </div>
+      </article>
+    </section>
+
+    <section aria-labelledby="family-title">
+      <h2 id="family-title">单协议</h2>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="card-title">仅 IPv4</span>
+          <span class="tag">top20</span>
+        </div>
+        <div class="url-row">
+          <code>https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ipv4-scanned-top20.txt</code>
+          <button type="button" class="copy">复制</button>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="card-title">仅 IPv6</span>
+          <span class="tag">top20</span>
+        </div>
+        <div class="url-row">
+          <code>https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ipv6-scanned-top20.txt</code>
+          <button type="button" class="copy">复制</button>
+        </div>
+      </article>
+    </section>
+
+    <section aria-labelledby="cdn-title">
+      <h2 id="cdn-title">加速</h2>
+
+      <article class="card">
+        <div class="card-head">
+          <span class="card-title">jsDelivr 加速</span>
+          <span class="tag">有缓存</span>
+        </div>
+        <div class="url-row">
+          <code>https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-top20.txt</code>
+          <button type="button" class="copy">复制</button>
+        </div>
+      </article>
+    </section>
+
+    <section class="notes" aria-labelledby="notes-title">
+      <h2 id="notes-title">说明</h2>
+      <ul>
+        <li>混合订阅有 top20 / top50 / top100 三档，数字越大包含越多。</li>
+        <li>电信、移动用户把 <code>china-cu.txt</code> 换成 <code>china-ct.txt</code> 或 <code>china-cm.txt</code>。</li>
+        <li>cfnew 只支持一个链接；要双栈就用混合文件。</li>
+        <li><code>china-*</code> 只保留 Globalping 中国探针实测合格的 IP，数量少但更可信；本轮没有合格 IP 时会暂时为空。</li>
+        <li>raw 链接访问不稳定时，可以改用 jsDelivr；它有几小时缓存。</li>
+      </ul>
+    </section>
+
+    <footer>
+      <a href="https://github.com/mystvbox/best-cf-ips-v4v6">GitHub 仓库</a>
+      <span> · </span>
+      <a href="https://github.com/mystvbox/best-cf-ips-v4v6/actions">更新记录</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var buttons = document.querySelectorAll(".copy");
+
+      function fallbackCopy(text) {
+        var area = document.createElement("textarea");
+        area.value = text;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.top = "-1000px";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        var ok = document.execCommand("copy");
+        document.body.removeChild(area);
+        if (!ok) throw new Error("copy failed");
+      }
+
+      function copyText(text) {
+        if (navigator.clipboard && window.isSecureContext) {
+          return navigator.clipboard.writeText(text).catch(function () {
+            fallbackCopy(text);
+          });
+        }
+        return new Promise(function (resolve, reject) {
+          try {
+            fallbackCopy(text);
+            resolve();
+          } catch (error) {
+            reject(error);
+          }
+        });
+      }
+
+      Array.prototype.forEach.call(buttons, function (button) {
+        button.addEventListener("click", function () {
+          var row = button.closest(".url-row");
+          var code = row ? row.querySelector("code") : null;
+          if (!code) return;
+
+          copyText(code.textContent.trim()).then(function () {
+            button.textContent = "已复制";
+            button.classList.add("copied");
+          }).catch(function () {
+            button.textContent = "复制失败";
+          }).then(function () {
+            window.setTimeout(function () {
+              button.textContent = "复制";
+              button.classList.remove("copied");
+            }, 1600);
+          });
+        });
+      });
+
+      Array.prototype.forEach.call(document.querySelectorAll(".url-row code"), function (code) {
+        code.title = "点击选中";
+        code.addEventListener("click", function () {
+          var range = document.createRange();
+          range.selectNodeContents(code);
+          var selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+        });
+      });
+
+      fetch("https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ip-scanned-top20.txt", { cache: "no-store" })
+        .then(function (response) {
+          if (!response.ok) throw new Error("HTTP " + response.status);
+          return response.text();
+        })
+        .then(function (text) {
+          var match = text.match(/^#.*?scanned at (.+)$/m);
+          document.getElementById("updated").textContent = match
+            ? "最后更新：" + match[1]
+            : "最后更新：未知";
+        })
+        .catch(function () {
+          document.getElementById("updated").textContent = "最后更新：请查看 GitHub Actions";
+        });
+    })();
+  </script>
+</body>
+</html>
