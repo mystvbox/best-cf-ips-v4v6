@@ -4,32 +4,47 @@
 
 ## 订阅地址
 
-把下面任意一条填入 edgetunnel / cfnew 的优选 IP 来源：
+每个地址都是独立代码块，点右上角的复制按钮即可，然后填入 edgetunnel / cfnew 的优选 IP 来源。
+
+**主订阅：IPv4 + IPv6 混合**
 
 ```text
-# 主订阅：IPv4 + IPv6 混合
 https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ip-scanned-top20.txt
+```
 
-# 联通用户优先（Globalping 实测合格）
+**联通用户优先：Globalping 实测合格**
+
+```text
 https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/china-cu.txt
+```
 
-# 任意运营商实测合格（v4 + v6）
+**任意运营商实测合格：v4 + v6**
+
+```text
 https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/china-all.txt
+```
 
-# 只要 IPv4 / 只要 IPv6
+**仅 IPv4**
+
+```text
 https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ipv4-scanned-top20.txt
+```
+
+**仅 IPv6**
+
+```text
 https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ipv6-scanned-top20.txt
+```
+
+**jsDelivr 加速（有缓存，更新可能延迟数小时）**
+
+```text
+https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-top20.txt
 ```
 
 混合订阅有 `top20` / `top50` / `top100` 三档，数字越大包含越多。电信、移动把 `cu` 换成 `ct`、`cm`。
 
 > cfnew 只支持一个链接；要双栈就用混合文件。
-
-jsDelivr 加速（有缓存，更新可能延迟数小时）：
-
-```text
-https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-top20.txt
-```
 
 ## 输出文件
 
