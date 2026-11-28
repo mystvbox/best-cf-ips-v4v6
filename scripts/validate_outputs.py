@@ -53,7 +53,7 @@ def is_cf(addr, nets) -> bool:
 def check_file(path: Path, v4_nets, v6_nets):
     errors = []
     warnings = []
-    allow_empty = "verified" in path.name or path.name.startswith("china-")
+    allow_empty = path.name.startswith("china-")
     raw = path.read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
         errors.append("文件带 UTF-8 BOM")
@@ -141,9 +141,7 @@ def main(argv=None):
 
     files = sorted(
         set(out_dir.glob("best-cf-ip*-scanned-top*.txt"))
-        | set(out_dir.glob("best-cf-ip-verified-*.txt"))
         | set(out_dir.glob("china-*.txt"))
-        | {out_dir / name for name in ("all.txt", "fast.txt", "stable.txt")}
         | {out_dir / "seed" / name for name in ("local-v4.txt", "local-v6.txt")}
     )
     files = [path for path in files if path.exists()]

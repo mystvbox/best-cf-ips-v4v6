@@ -1,17 +1,7 @@
 """纯托管模式：聚合国内多线实测源，输出 edgetunnel / cfnew 兼容的优选列表。
 
-设计目标
---------
-GitHub 官方 runner 在境外，无法直接测出「你家宽带 -> Cloudflare」的延迟。
-所以这里不再从 runner 盲扫，而是：
-
-1. 采集国内线路实测过的候选（WeTest / 4ce / HostMonit / 联通 termux）；
-2. 用 Cloudflare 官方网段过滤掉反代 IP；
-3. 在 runner 上做 TCP + TLS + HTTP 可达性复验（只筛死 IP，不用 runner 延迟排序）；
-4. 叠加你上次本机扫描的种子（seed/），保留真正的「本机效果」；
-5. 按线路、colo、源延迟排序，输出带国家/国旗的订阅文件。
-
-纯标准库，Linux / Windows 均可运行。
+采集国内实测候选，过滤 Cloudflare 网段，做 IPv4 可达性复验，叠加本机 seed，
+再用 Globalping 中国探针复测，按线路、colo、延迟排序输出。纯标准库实现。
 """
 
 from __future__ import annotations
@@ -48,7 +38,7 @@ from scan import (
 )
 from china_probe import apply_china_probes
 
-DEFAULT_COUNTS = (20, 50, 100, 200, 400)
+DEFAULT_COUNTS = (20, 50, 100)
 BEIJING = timezone(timedelta(hours=8))
 
 WETEST_URLS = {
@@ -875,67 +865,20 @@ def alternate(v4_rows, v6_rows):
     return merged
 
 
-def write_outputs(out_dir: Path, counts, v4_rows, v6_rows, colo_map, timestamp,
-                  preferred_carrier=""):
+def write_outputs(out_dir: Path, counts, v4_rows, v6_rows, colo_map, timestamp):
     written = []
-    for n in counts:
-        written.append(write_tier(out_dir / "best-cf-ipv4-scanned-top{}.txt".format(n), v4_rows, n, colo_map, timestamp, family=4))
-        written.append(write_tier(out_dir / "best-cf-ipv6-scanned-top{}.txt".format(n), v6_rows, n, colo_map, timestamp, family=6))
-
     merged = alternate(v4_rows, v6_rows)
     for n in counts:
         written.append(write_tier(out_dir / "best-cf-ip-scanned-top{}.txt".format(n), merged, n, colo_map, timestamp))
 
-    # 分线路文件（混合 v4+v6）
-    for carrier in ("CU", "CT", "CM"):
-        rows = [
-            row for row in merged
-            if carrier in (row.get("carriers") or [])
-            or (carrier == preferred_carrier and row.get("source") == "seed")
-        ]
-        if not rows:
-            continue
-        rows = rank_rows(rows, carrier, 0)
-        for n in counts:
-            written.append(
-                write_tier(
-                    out_dir / "best-cf-ip-{}-scanned-top{}.txt".format(carrier.lower(), n),
-                    rows,
-                    n,
-                    colo_map,
-                    timestamp,
-                    carrier=carrier,
-                )
-            )
-
-    # 便捷文件
-    all_rows = merged
-    fast_rows = [
-        row for row in merged
-        if (row.get("speed_mbps") or 0) >= 5.0 and row.get("runner_ok", -1) != 0
-    ]
-    stable_rows = [
-        row for row in merged
-        if (row.get("loss") is None or row.get("loss") == 0)
-        and row.get("runner_ok", -1) != 0
-        and (row.get("speed_mbps") or 0) >= 1.0
-    ]
-    for name, rows in (("all.txt", all_rows), ("fast.txt", fast_rows), ("stable.txt", stable_rows)):
-        if not rows:
-            continue
-        content = ["# {} best cf ips scanned at {}".format(len(rows), timestamp)]
-        content += [format_line(row, colo_map) for row in rows]
-        (out_dir / name).write_text("\n".join(content) + "\n", encoding="utf-8", newline="\n")
-        log("已写入 {}（{} 条）".format(name, len(rows)))
-        written.append(out_dir / name)
+    # 单协议固定 top20，减少文件数量。
+    family_count = 20
+    written.append(write_tier(out_dir / "best-cf-ipv4-scanned-top{}.txt".format(family_count), v4_rows, family_count, colo_map, timestamp, family=4))
+    written.append(write_tier(out_dir / "best-cf-ipv6-scanned-top{}.txt".format(family_count), v6_rows, family_count, colo_map, timestamp, family=6))
     return [path for path in written if path]
 
 
-def _verified_rtt(row, carrier="", dual=False):
-    if dual:
-        cu = row.get("china_cu_rtt_ms")
-        cm = row.get("china_cm_rtt_ms")
-        return max(cu if cu is not None else 999999, cm if cm is not None else 999999)
+def _verified_rtt(row, carrier=""):
     if carrier:
         value = row.get("china_{}_rtt_ms".format(carrier.lower()))
         return value if value is not None else 999999
@@ -948,17 +891,15 @@ def _verified_rtt(row, carrier="", dual=False):
     return min(values) if values else 999999
 
 
-def _verified_subset(rows, carrier="", dual=False):
-    if dual:
-        selected = [row for row in rows if row.get("china_cu_cm_qualified")]
-    elif carrier:
+def _verified_subset(rows, carrier=""):
+    if carrier:
         selected = [row for row in rows if row.get("china_{}_qualified".format(carrier.lower()))]
     else:
         selected = [row for row in rows if row.get("china_any_qualified")]
     return sorted(
         selected,
         key=lambda row: (
-            _verified_rtt(row, carrier, dual),
+            _verified_rtt(row, carrier),
             -(row.get("speed_mbps") or 0),
             row.get("latency") if row.get("latency") is not None else 9999,
             row["ip"],
@@ -967,34 +908,27 @@ def _verified_subset(rows, carrier="", dual=False):
 
 
 def write_verified_outputs(out_dir: Path, v4_rows, v6_rows, colo_map, timestamp):
-    """输出只包含国内运营商实测合格 IP 的双栈订阅（失败则清空，不沿用旧数据）。"""
+    """输出只包含国内运营商实测合格 IP 的订阅（失败则清空，不沿用旧数据）。"""
     written = []
     groups = (
-        ("all", "", False, "任意运营商", ""),
-        ("cu", "CU", False, "联通", "CU"),
-        ("ct", "CT", False, "电信", "CT"),
-        ("cm", "CM", False, "移动", "CM"),
-        ("cu-cm", "", True, "联通+移动", "CU"),
+        ("all", "", "任意运营商", ""),
+        ("cu", "CU", "联通", "CU"),
+        ("ct", "CT", "电信", "CT"),
+        ("cm", "CM", "移动", "CM"),
     )
-    for name, carrier, dual, label, label_carrier in groups:
-        v4 = _verified_subset(v4_rows, carrier, dual)
-        v6 = _verified_subset(v6_rows, carrier, dual)
+    for name, carrier, label, label_carrier in groups:
+        v4 = _verified_subset(v4_rows, carrier)
+        v6 = _verified_subset(v6_rows, carrier)
         rows = alternate(v4, v6)
         header = "# {} best cf ips verified on China {} at {}".format(len(rows), label, timestamp)
         content = [header] + [format_line(row, colo_map, label_carrier) for row in rows]
-        path = out_dir / "best-cf-ip-verified-{}.txt".format(name)
+        path = out_dir / "china-{}.txt".format(name)
         path.write_text("\n".join(content) + "\n", encoding="utf-8", newline="\n")
         written.append(path)
         if rows:
-            log("已写入 {}（{} 条：v4 {} / v6 {}）".format(
-                path.name, len(rows), len(v4), len(v6)))
+            log("已写入 {}（{} 条：v4 {} / v6 {}）".format(path.name, len(rows), len(v4), len(v6)))
         else:
             warn("{} 本轮没有合格的国内实测 IP，已写成空列表".format(path.name))
-        # 社区习惯的短文件名（china-all.txt / china-cu.txt 等），内容与 verified 文件一致。
-        if name in ("all", "cu", "ct", "cm", "cu-cm"):
-            alias = out_dir / "china-{}.txt".format(name)
-            alias.write_text("\n".join(content) + "\n", encoding="utf-8", newline="\n")
-            written.append(alias)
     return written
 
 
@@ -1280,8 +1214,7 @@ def main(argv=None):
 
     # 输出
     timestamp = datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M")
-    write_outputs(out_dir, args.counts, v4_ranked, v6_ranked, colo_map, timestamp,
-                  args.preferred_carrier)
+    write_outputs(out_dir, args.counts, v4_ranked, v6_ranked, colo_map, timestamp)
     write_verified_outputs(out_dir, v4_ranked, v6_ranked, colo_map, timestamp)
     write_diagnostics(out_dir, all_ranked, china_stats)
     write_summary(out_dir, all_ranked, source_counts, seed_counts, started_at,
