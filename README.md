@@ -1,6 +1,6 @@
 # Best CF IPs（IPv4 + IPv6，纯托管）
 
-自动生成 Cloudflare 优选 IP，输出 edgetunnel / cfnew 兼容的纯文本订阅。GitHub Actions 每 6 小时抓取国内多线实测数据，用 Globalping 中国电信/联通/移动探针复测后自动提交，不需要自己的电脑或 VPS。
+自动生成 Cloudflare 优选 IP，输出 edgetunnel / cfnew 兼容的纯文本订阅。GitHub Actions 每 4 小时抓取国内多线实测数据，用 Globalping 中国电信/联通/移动探针复测后自动提交，不需要自己的电脑或 VPS。
 
 ## 订阅地址
 
@@ -71,7 +71,7 @@ https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-to
 
 `seed/` 保存了本机实测快照，每个协议前 20 个固定占据榜首，所以榜单头部仍然是你家宽带的效果。
 
-每 6 小时自动运行一次（北京时间 04:30 / 10:30 / 16:30 / 22:30）。
+每 4 小时自动运行一次（北京时间 01:30 / 05:30 / 09:30 / 13:30 / 17:30 / 21:30）。GitHub 定时任务高峰期会延迟几分钟到几小时，个别时段甚至可能被跳过，属正常现象；以 Actions 运行记录为准。
 
 ## 部署
 
