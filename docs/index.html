@@ -358,6 +358,17 @@
 
       <article class="card">
         <div class="card-head">
+          <span class="card-title">联通 + 移动双网合格</span>
+          <span class="tag">CU+CM · 交集</span>
+        </div>
+        <div class="url-row">
+          <code>https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/china-cu-cm.txt</code>
+          <button type="button" class="copy">复制</button>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
           <span class="card-title">任意运营商实测合格</span>
           <span class="tag">ALL · v4+v6</span>
         </div>
@@ -413,7 +424,7 @@
       <h2 id="notes-title">说明</h2>
       <ul>
         <li>混合订阅有 top20 / top50 / top100 三档，数字越大包含越多。</li>
-        <li>电信、移动用户把 <code>china-cu.txt</code> 换成 <code>china-ct.txt</code> 或 <code>china-cm.txt</code>。</li>
+        <li>电信、移动用户把 <code>china-cu.txt</code> 换成 <code>china-ct.txt</code> 或 <code>china-cm.txt</code>；联通和移动双网用户用 <code>china-cu-cm.txt</code>。</li>
         <li>cfnew 只支持一个链接；要双栈就用混合文件。</li>
         <li><code>china-*</code> 只保留 Globalping 中国探针实测合格的 IP，数量少但更可信；本轮没有合格 IP 时会暂时为空。</li>
         <li>raw 链接访问不稳定时，可以改用 jsDelivr；它有几小时缓存。</li>

@@ -20,6 +20,12 @@ https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ip-scan
 https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/china-cu.txt
 ```
 
+**联通 + 移动双网合格：v4 + v6**
+
+```text
+https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/china-cu-cm.txt
+```
+
 **任意运营商实测合格：v4 + v6**
 
 ```text
@@ -44,7 +50,7 @@ https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ipv6-sc
 https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-top20.txt
 ```
 
-混合订阅有 `top20` / `top50` / `top100` 三档，数字越大包含越多。电信、移动把 `cu` 换成 `ct`、`cm`。
+混合订阅有 `top20` / `top50` / `top100` 三档，数字越大包含越多。电信、移动把 `cu` 换成 `ct`、`cm`；联通和移动双网都要就选用 `china-cu-cm.txt`（两边都实测合格的交集）。
 
 > cfnew 只支持一个链接；要双栈就用混合文件。
 
@@ -56,6 +62,7 @@ https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-to
 | `best-cf-ipv4-scanned-top20.txt` | 仅 IPv4 |
 | `best-cf-ipv6-scanned-top20.txt` | 仅 IPv6 |
 | `china-{all,cu,ct,cm}.txt` | Globalping 中国探针实测合格，数量少但更可信 |
+| `china-cu-cm.txt` | 联通和移动都实测合格的交集，适合双网用户 |
 
 格式：IPv4 为 `IP:443#HK 🇭🇰`，IPv6 为 `[IP]:443#US 🇺🇸`。IPv6 必须带方括号。
 
@@ -67,7 +74,8 @@ https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-to
 2. 用 Cloudflare 官方网段过滤；
 3. 对 IPv4 做 TCP + TLS + HTTP 可达性复验，只淘汰死 IP；
 4. 用 Globalping 中国电信/联通/移动 eyeball 探针复测头部候选：同一运营商至少 2 个不同探针成功、TCP RTT 中位数 ≤300ms 才算合格；
-5. 按「本机 seed 前 20 > 国内实测 > 线路 > colo > 延迟」排序输出。
+5. 按「本机 seed 前 20 > 国内实测 > 线路 > colo > 延迟」排序输出；
+6. 额外生成 `china-cu-cm.txt`，只收录联通和移动都实测合格的地址（交集）。
 
 `seed/` 保存了本机实测快照，每个协议前 20 个固定占据榜首，所以榜单头部仍然是你家宽带的效果。
 

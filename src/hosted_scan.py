@@ -879,6 +879,10 @@ def write_outputs(out_dir: Path, counts, v4_rows, v6_rows, colo_map, timestamp):
 
 
 def _verified_rtt(row, carrier=""):
+    if carrier == "CU+CM":
+        values = [row.get("china_cu_rtt_ms"), row.get("china_cm_rtt_ms")]
+        values = [value for value in values if value is not None]
+        return max(values) if values else 999999
     if carrier:
         value = row.get("china_{}_rtt_ms".format(carrier.lower()))
         return value if value is not None else 999999
@@ -892,7 +896,12 @@ def _verified_rtt(row, carrier=""):
 
 
 def _verified_subset(rows, carrier=""):
-    if carrier:
+    if carrier == "CU+CM":
+        selected = [
+            row for row in rows
+            if row.get("china_cu_qualified") and row.get("china_cm_qualified")
+        ]
+    elif carrier:
         selected = [row for row in rows if row.get("china_{}_qualified".format(carrier.lower()))]
     else:
         selected = [row for row in rows if row.get("china_any_qualified")]
@@ -915,6 +924,7 @@ def write_verified_outputs(out_dir: Path, v4_rows, v6_rows, colo_map, timestamp)
         ("cu", "CU", "联通", "CU"),
         ("ct", "CT", "电信", "CT"),
         ("cm", "CM", "移动", "CM"),
+        ("cu-cm", "CU+CM", "联通+移动", ""),
     )
     for name, carrier, label, label_carrier in groups:
         v4 = _verified_subset(v4_rows, carrier)

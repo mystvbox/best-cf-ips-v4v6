@@ -90,7 +90,9 @@ jobs:
           if-no-files-found: ignore
 
       - name: Commit results
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p state
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -99,9 +101,36 @@ jobs:
             echo "No changes, skip commit"
             exit 0
           fi
-          git commit -m "chore: update cf ips $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M') [skip ci]"
-          git pull --rebase origin "${GITHUB_REF_NAME}"
-          git push
+
+          # 先把本轮生成结果备份出来：远端如果在本轮运行期间有新提交，
+          # 直接 rebase 容易在生成文件上冲突，改为 reset 后重放再重试。
+          git diff --cached --name-only -z > /tmp/cf-ip-result-files.list
+          tar --null --files-from=/tmp/cf-ip-result-files.list -czf /tmp/cf-ip-results.tar.gz
+
+          for attempt in 1 2 3; do
+            echo "Push attempt ${attempt}/3"
+            git fetch origin "${GITHUB_REF_NAME}"
+            git reset --hard "origin/${GITHUB_REF_NAME}"
+            tar -xzf /tmp/cf-ip-results.tar.gz
+            git add best-cf-ip*-scanned-top*.txt china-*.txt seed/ state/
+
+            if git diff --cached --quiet; then
+              echo "Latest remote branch already contains these results"
+              exit 0
+            fi
+
+            git commit -m "chore: update cf ips $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M') [skip ci]"
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              echo "Pushed successfully"
+              exit 0
+            fi
+
+            echo "Push rejected because the remote branch moved; retrying"
+            sleep 2
+          done
+
+          echo "Failed to push results after 3 attempts"
+          exit 1
 
       - name: Job summary
         if: always()
