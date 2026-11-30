@@ -503,20 +503,39 @@
         });
       });
 
-      fetch("https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ip-scanned-top20.txt", { cache: "no-store" })
-        .then(function (response) {
-          if (!response.ok) throw new Error("HTTP " + response.status);
-          return response.text();
-        })
-        .then(function (text) {
-          var match = text.match(/^#.*?scanned at (.+)$/m);
-          document.getElementById("updated").textContent = match
-            ? "最后更新：" + match[1]
-            : "最后更新：未知";
-        })
-        .catch(function () {
-          document.getElementById("updated").textContent = "最后更新：请查看 GitHub Actions";
-        });
+      var updatedEl = document.getElementById("updated");
+      var updatedSources = [
+        "./updated.txt",
+        "https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ip-scanned-top20.txt",
+        "https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-top20.txt"
+      ];
+
+      function setUpdatedLabel(text) {
+        if (updatedEl) updatedEl.textContent = text;
+      }
+
+      function tryUpdated(index) {
+        if (index >= updatedSources.length) {
+          setUpdatedLabel("最后更新：请查看 GitHub Actions");
+          return;
+        }
+
+        fetch(updatedSources[index], { cache: "no-store" })
+          .then(function (response) {
+            if (!response.ok) throw new Error("HTTP " + response.status);
+            return response.text();
+          })
+          .then(function (text) {
+            var match = text.match(/^#.*?(?:scanned at|verified on China .+? at) (.+)$/m);
+            if (!match) throw new Error("timestamp not found");
+            setUpdatedLabel("最后更新：" + match[1]);
+          })
+          .catch(function () {
+            tryUpdated(index + 1);
+          });
+      }
+
+      tryUpdated(0);
     })();
   </script>
 </body>

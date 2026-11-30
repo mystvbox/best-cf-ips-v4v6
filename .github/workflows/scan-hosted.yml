@@ -76,6 +76,11 @@ jobs:
       - name: Validate output
         run: python scripts/validate_outputs.py
 
+      - name: Publish update timestamp for Pages
+        run: |
+          mkdir -p docs
+          head -n 1 best-cf-ip-scanned-top20.txt > docs/updated.txt
+
       - name: Upload diagnostics
         if: always()
         continue-on-error: true
@@ -96,7 +101,7 @@ jobs:
           mkdir -p state
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add best-cf-ip*-scanned-top*.txt china-*.txt seed/ state/
+          git add best-cf-ip*-scanned-top*.txt china-*.txt seed/ state/ docs/updated.txt
           if git diff --cached --quiet; then
             echo "No changes, skip commit"
             exit 0
@@ -112,7 +117,7 @@ jobs:
             git fetch origin "${GITHUB_REF_NAME}"
             git reset --hard "origin/${GITHUB_REF_NAME}"
             tar -xzf /tmp/cf-ip-results.tar.gz
-            git add best-cf-ip*-scanned-top*.txt china-*.txt seed/ state/
+            git add best-cf-ip*-scanned-top*.txt china-*.txt seed/ state/ docs/updated.txt
 
             if git diff --cached --quiet; then
               echo "Latest remote branch already contains these results"
