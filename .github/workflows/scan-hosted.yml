@@ -8,6 +8,17 @@ on:
     # UTC 01:16 / 05:16 / 09:16 / 13:16 / 17:16 / 21:16 = 北京时间 09:16 / 13:16 / 17:16 / 21:16 / 01:16 / 05:16
     # 每 4 小时一班、错开整点高峰：GitHub 定时任务高峰期会延迟甚至跳过，时段越多越不容易整天没更新
     - cron: "16 1,5,9,13,17,21 * * *"
+  push:
+    # 推送 seed / 扫描逻辑 / 工作流改动后立即自动跑一轮；
+    # 机器人提交的输出文件不在这些路径内，不会互相触发死循环。
+    branches:
+      - main
+    paths:
+      - "seed/**"
+      - "src/**"
+      - "tests/**"
+      - "scripts/validate_outputs.py"
+      - ".github/workflows/scan-hosted.yml"
   workflow_dispatch:
     inputs:
       carrier:
