@@ -36,7 +36,11 @@ from scan import (
     read_text,
     warn,
 )
-from china_probe import SEED_ROTATION_LIMIT, apply_china_probes
+from china_probe import (
+    MIN_PROBES_PER_ISP,
+    apply_china_probes,
+    recovery_candidates,
+)
 
 DEFAULT_COUNTS = (20, 50, 100)
 BEIJING = timezone(timedelta(hours=8))
@@ -448,6 +452,31 @@ def parse_seed(path: Path, version: int):
     return rows
 
 
+def load_recovery_rows(history_path: Path, version: int, existing_ips, now=None):
+    """从 7 天历史恢复曾实测合格、但当前种子和源都已消失的 IP。"""
+    existing_ips = set(existing_ips or ())
+    rows = []
+    for item in recovery_candidates(history_path, version=version, now=now):
+        ip = str(item.get("ip") or "")
+        if not ip or ip in existing_ips:
+            continue
+        carriers = list(item.get("carriers") or [])
+        row = make_row(
+            ip=ip,
+            version=version,
+            source="recovery",
+            source_rank=6,
+            carrier=carriers[0] if carriers else "",
+            colo=item.get("colo") or "",
+            country="",
+            updated=item.get("last_at") or "",
+        )
+        row["carriers"] = carriers
+        row["carrier_name"] = CARRIER_NAMES.get(row["carrier"], row["carrier"])
+        rows.append(row)
+    return rows
+
+
 # ---------------------------------------------------------------------------
 # Cloudflare 网段过滤
 # ---------------------------------------------------------------------------
@@ -632,21 +661,63 @@ def seed_live_rank(row, preferred: str) -> int:
     return 2
 
 
+def _preferred_carrier_failed(row, preferred: str) -> bool:
+    """优先线路是否已确认不合格；未测或探针不足 2 个时不算失败。"""
+    key = preferred.lower()
+    if row.get("china_{}_qualified".format(key)):
+        return False
+    probes = row.get("china_{}_probes".format(key))
+    if probes is None:
+        # 兼容没有 probes 字段的旧数据 / 精简测试行。
+        return bool(row.get("china_{}_tested".format(key)))
+    return probes >= MIN_PROBES_PER_ISP
+
+
+def _partial_china_probe(row) -> bool:
+    """是否存在已开测但探针不足 2 个的运营商（仍需补测）。"""
+    for carrier in ("CU", "CT", "CM"):
+        probes = row.get("china_{}_probes".format(carrier.lower()))
+        if probes is not None and 0 < probes < MIN_PROBES_PER_ISP:
+            return True
+    return False
+
+
+def seed_local_priority(row, preferred: str, seed_priority_limit: int) -> int:
+    """本机前 N 个种子保留本地优先；优先线路确认不合格时才让位给其他候选。
+
+    - 未测过、优先线路未测到、或优先线路探针不足 2 个：保留本地优先（0）；
+    - 优先线路已测满 2 个探针且仍不合格：降为普通候选（1）；
+    - 没有指定优先线路时：任意线路合格或仍有线路待补测则保留，
+      所有已测线路都确认不合格才让位。
+    """
+    if row.get("source") != "seed":
+        return 1
+    order = row.get("seed_order")
+    if order is None or order >= seed_priority_limit:
+        return 1
+    if not row.get("china_tested_isps"):
+        return 0
+    if preferred:
+        return 1 if _preferred_carrier_failed(row, preferred) else 0
+    if row.get("china_any_qualified"):
+        return 0
+    return 0 if _partial_china_probe(row) else 1
+
+
 def rank_rows(rows, preferred: str, seed_priority_limit: int = 20):
-    """种子前 N 个优先保留本机顺序；其余按国内实测/线路/colo/延迟排序。"""
-    seed_counter = {4: 0, 6: 0}
+    """本机种子优先保留本地顺序，但实测失败的头部种子让位给合格候选竞争。"""
     for row in rows:
-        if row["source"] == "seed":
-            seed_counter[row["version"]] += 1
-            row["seed_priority"] = 0 if seed_counter[row["version"]] <= seed_priority_limit else 1
+        order = row.get("seed_order")
+        if row["source"] == "seed" and order is not None:
+            row["seed_priority"] = 0 if order < seed_priority_limit else 1
         else:
             row["seed_priority"] = 1
 
     def key(row):
+        local = seed_local_priority(row, preferred, seed_priority_limit)
         return (
-            row["seed_priority"],
-            seed_live_rank(row, preferred),
-            row["seed_order"] if row["source"] == "seed" and row["seed_priority"] == 0 else 0,
+            local,
+            row.get("seed_order", 0) if local == 0 else 0,
             china_rank(row, preferred),
             carrier_rank(row.get("carriers") or [], preferred),
             colo_rank(row["colo"]),
@@ -1071,7 +1142,8 @@ def write_summary(out_dir: Path, rows, source_counts, seed_counts, started_at,
         "notes": [
             "Globalping 中国探针负责电信/联通/移动实测；同一运营商至少 2 个不同探针成功且 RTT 中位数 <=300ms 才算合格。",
             "GitHub runner 在境外，runner 延迟只用于淘汰死 IP，不参与排序。",
-            "seed/ 是本机扫描结果，每个协议前 20 个优先保留；IPv6 在无 v6 出口的 runner 上不做复验。",
+            "seed/ 是本机扫描结果，每个协议前 20 个在合格时优先保留本地顺序；实测失败的种子让位给恢复池/新鲜源中的合格候选。",
+            "国内实测历史保留 7 天；曾合格但当前源消失的 IP 会进入恢复池，全部本地种子参与轮换，不足 2 个探针的候选优先补测。",
         ],
     }
     path = out_dir / "output" / "summary.json"
@@ -1087,15 +1159,17 @@ def write_summary(out_dir: Path, rows, source_counts, seed_counts, started_at,
 
 
 def china_pool(rows, limit):
-    """国内探测候选池：种子前 SEED_ROTATION_LIMIT 个必留，其余名额优先给新鲜源，最后补种子。"""
+    """国内探测回填候选池：全部本机种子 > 历史恢复 > 新鲜源，仍遵守池上限。"""
     seeds = [row for row in rows if row.get("source") == "seed"]
     seeds.sort(key=lambda row: row.get("seed_order") if row.get("seed_order") is not None else 99999)
-    fresh = [row for row in rows if row.get("source") != "seed"]
+    recovery = [row for row in rows if row.get("source") == "recovery"]
+    recovery.sort(key=lambda row: (row.get("source_rank", 9), row["ip"]))
+    fresh = [row for row in rows if row.get("source") not in ("seed", "recovery")]
     fresh.sort(key=lambda row: (
         row.get("source_rank", 9),
         row.get("latency") if row.get("latency") is not None else 9999.0,
     ))
-    ordered = seeds[:SEED_ROTATION_LIMIT] + fresh + seeds[SEED_ROTATION_LIMIT:]
+    ordered = seeds + recovery + fresh
     seen = set()
     result = []
     for row in ordered:
@@ -1129,7 +1203,7 @@ def parse_args(argv=None):
     parser.add_argument("--out-dir", default=str(ROOT))
     parser.add_argument("--seed-dir", default=str(ROOT / "seed"))
     parser.add_argument("--seed-priority", type=int, default=20,
-                        help="每个协议保留前 N 个本机种子结果（默认 20）")
+                        help="每个协议本机种子优先保留数（默认 20；实测失败时由合格候选补位）")
     parser.add_argument("--no-seed", action="store_true", help="不使用 seed/ 本机种子")
     parser.add_argument("--workers", type=int, default=40)
     parser.add_argument("--timeout", type=float, default=4.0)
@@ -1142,11 +1216,11 @@ def parse_args(argv=None):
     parser.add_argument("--china-budget-v4", type=int, default=None,
                         help="本轮 IPv4 国内探针 IP 数（默认读 CHINA_PROBE_BUDGET，24）")
     parser.add_argument("--china-budget-v6", type=int, default=None,
-                        help="本轮 IPv6 国内探针 IP 数（默认读 CHINA_IPV6_PROBE_BUDGET，8）")
-    parser.add_argument("--china-pool-v4", type=int, default=150,
-                        help="参与国内实测的 IPv4 候选池大小（默认 150）")
-    parser.add_argument("--china-pool-v6", type=int, default=80,
-                        help="参与国内实测的 IPv6 候选池大小（默认 80）")
+                        help="本轮 IPv6 国内探针 IP 数（默认读 CHINA_IPV6_PROBE_BUDGET，14）")
+    parser.add_argument("--china-pool-v4", type=int, default=2000,
+                        help="参与国内实测回填的 IPv4 候选池大小（默认 2000）")
+    parser.add_argument("--china-pool-v6", type=int, default=2000,
+                        help="参与国内实测回填的 IPv6 候选池大小（默认 2000）")
     args = parser.parse_args(argv)
     try:
         args.counts = sorted({int(x.strip()) for x in args.counts.split(",") if x.strip()})
@@ -1173,7 +1247,7 @@ def main(argv=None):
     errors = {}
     rows = []
 
-    # 种子：本机扫描结果，最高优先级（前 N 个直接占据榜单头部）
+    # 种子：本机扫描结果，合格时优先保留本地顺序，实测失败时让位给合格候选
     seed_counts = {}
     if args.no_seed:
         log("已跳过 seed/ 本机种子")
@@ -1242,6 +1316,19 @@ def main(argv=None):
             warn("IPv4 复验全部失败，保留源数据（请检查 runner 网络）")
             for row in v4_rows:
                 row["runner_ok"] = -1
+
+    # 历史恢复池：7 天内曾在中国探针实测合格、但当前种子和新鲜源已不再包含的 IP。
+    existing_ips = {row["ip"] for row in merged}
+    recovered_total = 0
+    for version, target_rows in ((4, v4_rows), (6, v6_rows)):
+        history_path = out_dir / "state" / "china-history-v{}.json".format(version)
+        recovered = load_recovery_rows(history_path, version, existing_ips)
+        if recovered:
+            target_rows.extend(recovered)
+            recovered_total += len(recovered)
+            log("历史恢复 IPv{}: {} 条（7 天内实测合格）".format(version, len(recovered)))
+    if recovered_total:
+        source_counts["recovery"] = recovered_total
 
     # 国内运营商实测：Globalping 中国电信/联通/移动探针。
     # 放在 runner 复验之后，避免把额度花在已确认死亡的 IPv4 上。

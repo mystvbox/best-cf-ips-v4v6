@@ -35,7 +35,7 @@ on:
         description: "输出档位（逗号分隔）"
         default: "20,50,100"
       seed_priority:
-        description: "每个协议保留多少个本机种子结果"
+        description: "每个协议优先保留多少个本机种子（实测不合格时由合格候选补位）"
         default: "20"
       no_validate:
         description: "跳过 runner 可达性复验（不建议）"
@@ -106,7 +106,7 @@ jobs:
           # 可选：在仓库 Settings -> Secrets 里配置，免费额度从 250/h 提升。
           GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}
           CHINA_PROBE_BUDGET: "24"
-          CHINA_IPV6_PROBE_BUDGET: "8"
+          CHINA_IPV6_PROBE_BUDGET: "14"
         run: |
           python src/hosted_scan.py \
             --carrier "${{ inputs.carrier || 'auto' }}" \
@@ -190,9 +190,9 @@ jobs:
             echo ""
             echo "- 更新时间：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M %Z')"
             echo "- 优先线路：${{ inputs.carrier || 'auto' }}"
-            echo "- 本机种子：每个协议前 ${{ inputs.seed_priority || '20' }} 个"
-            echo '- 国内实测：Globalping 电信/联通/移动探针，每运营商 >=2 探针且 RTT <=300ms'
-            echo '- 输出：best-cf-ip*-scanned-top{20,50,100}.txt、china-{all,cu,ct,cm}.txt'
+            echo "- 本机种子：每个协议前 ${{ inputs.seed_priority || '20' }} 个合格时优先保留，失败让位；全部种子分批轮换"
+            echo '- 国内实测：Globalping 电信/联通/移动探针，每运营商 >=2 探针且 RTT <=300ms；启用历史恢复池与缺探针补测'
+            echo '- 输出：best-cf-ip*-scanned-top{20,50,100}.txt、china-{all,cu,ct,cm,cu-cm}.txt'
             echo ""
             echo "> 延迟和 colo 来自国内多线实测源 + Globalping 中国探针；GitHub runner 只做 IPv4 可达性复验。"
           } >> "$GITHUB_STEP_SUMMARY"

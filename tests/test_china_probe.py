@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -162,8 +165,113 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(len(targets), 24)
         seed_orders = [row["seed_order"] for row in targets if row.get("seed_order") is not None]
         fresh_rows = [row for row in targets if row.get("seed_order") is None]
-        self.assertEqual(seed_orders, list(range(20, 28)))
-        self.assertEqual(len(fresh_rows), 16)
+        self.assertEqual(seed_orders, list(range(20, 32)))
+        self.assertEqual(len(fresh_rows), 12)
+
+    def test_seed_rotation_reaches_seeds_past_old_limit(self):
+        rows = []
+        records = []
+        for order in range(60):
+            ip = "10.0.0.{}".format(order)
+            rows.append({"ip": ip, "seed_order": order, "source_rank": 0, "latency": None})
+            if order < 40:
+                record = sample("p", 100, at="2026-12-10T00:00:00+00:00")
+                record["ip"] = ip
+                records.append(record)
+        for index in range(10):
+            rows.append({"ip": "10.0.1.{}".format(index), "source_rank": 1, "latency": 50.0})
+        targets = cp._select_targets(rows, records, 4)
+        seed_orders = [row["seed_order"] for row in targets if row.get("seed_order") is not None]
+        self.assertEqual(seed_orders, [40, 41])
+        self.assertEqual(len(targets), 4)
+
+    def test_partial_probe_retest_prioritized_before_fresh(self):
+        rows = []
+        records = []
+        for order in range(2):
+            ip = "10.0.0.{}".format(order)
+            rows.append({"ip": ip, "seed_order": order, "source_rank": 0, "latency": None})
+            for isp in ("CU", "CT", "CM"):
+                for key, rtt in (("{}-a".format(isp), 100), ("{}-b".format(isp), 120)):
+                    records.append({
+                        "ip": ip, "isp": isp, "probe_key": key, "ok": True,
+                        "rtt_ms": rtt, "colo": "HKG", "at": "2026-12-10T00:00:00+00:00",
+                    })
+        rows.append({"ip": "10.0.1.0", "source_rank": 2, "latency": 80.0})
+        rows.append({"ip": "10.0.1.1", "source_rank": 1, "latency": 70.0})
+        for index in range(5):
+            rows.append({"ip": "10.0.2.{}".format(index), "source_rank": 1, "latency": 60.0})
+        records.append({
+            "ip": "10.0.1.0", "isp": "CM", "probe_key": "cm-a", "ok": True,
+            "rtt_ms": 210.0, "colo": "LAX", "at": "2026-12-16T00:00:00+00:00",
+        })
+        records.append({
+            "ip": "10.0.1.1", "isp": "CM", "probe_key": "cm-a", "ok": False,
+            "rtt_ms": None, "colo": "", "at": "2026-12-16T00:00:00+00:00",
+        })
+        targets = cp._select_targets(
+            rows, records, 4, now=datetime(2026, 12, 17, tzinfo=timezone.utc))
+        ips = [row["ip"] for row in targets]
+        self.assertEqual(len(targets), 4)
+        self.assertEqual(ips[0], "10.0.1.0")
+        self.assertNotIn("10.0.1.1", ips)
+        self.assertEqual(
+            [row["seed_order"] for row in targets if row.get("seed_order") is not None],
+            [0, 1],
+        )
+
+    def test_stale_qualified_recovery_is_refreshed(self):
+        rows = []
+        records = []
+        for order in range(2):
+            ip = "10.0.0.{}".format(order)
+            rows.append({"ip": ip, "seed_order": order, "source_rank": 0, "latency": None})
+            for key in ("ct-a", "ct-b"):
+                records.append({
+                    "ip": ip, "isp": "CT", "probe_key": key, "ok": True,
+                    "rtt_ms": 100.0, "colo": "HKG", "at": "2026-12-16T00:00:00+00:00",
+                })
+        rows.append({"ip": "10.0.9.0", "source": "recovery", "source_rank": 6})
+        for key in ("ct-a", "ct-b"):
+            records.append({
+                "ip": "10.0.9.0", "isp": "CT", "probe_key": key, "ok": True,
+                "rtt_ms": 100.0, "colo": "HKG", "at": "2026-12-12T00:00:00+00:00",
+            })
+        for index in range(5):
+            rows.append({"ip": "10.0.2.{}".format(index), "source_rank": 1, "latency": 60.0})
+        targets = cp._select_targets(
+            rows, records, 4, now=datetime(2026, 12, 17, tzinfo=timezone.utc))
+        self.assertEqual(len(targets), 4)
+        self.assertIn("10.0.9.0", [row["ip"] for row in targets])
+
+    def test_recovery_candidates_filters_qualified_and_version(self):
+        history = {"records": [
+            {"ip": "104.16.0.1", "isp": "CU", "probe_key": "cu-a", "ok": True,
+             "rtt_ms": 100.0, "colo": "HKG", "at": "2026-12-16T00:00:00+00:00"},
+            {"ip": "104.16.0.1", "isp": "CU", "probe_key": "cu-b", "ok": True,
+             "rtt_ms": 150.0, "colo": "LAX", "at": "2026-12-16T01:00:00+00:00"},
+            {"ip": "104.16.0.2", "isp": "CT", "probe_key": "ct-a", "ok": True,
+             "rtt_ms": 100.0, "colo": "HKG", "at": "2026-12-16T00:00:00+00:00"},
+            {"ip": "2606:4700::1", "isp": "CT", "probe_key": "ct-a", "ok": True,
+             "rtt_ms": 100.0, "colo": "SJC", "at": "2026-12-16T00:00:00+00:00"},
+            {"ip": "2606:4700::1", "isp": "CT", "probe_key": "ct-b", "ok": True,
+             "rtt_ms": 120.0, "colo": "LAX", "at": "2026-12-16T01:00:00+00:00"},
+            {"ip": "104.16.0.3", "isp": "CU", "probe_key": "cu-a", "ok": True,
+             "rtt_ms": 100.0, "colo": "HKG", "at": "2026-12-01T00:00:00+00:00"},
+            {"ip": "104.16.0.3", "isp": "CU", "probe_key": "cu-b", "ok": True,
+             "rtt_ms": 110.0, "colo": "HKG", "at": "2026-12-01T00:00:00+00:00"},
+        ]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history.json"
+            path.write_text(json.dumps(history), encoding="utf-8")
+            now = datetime(2026, 12, 17, tzinfo=timezone.utc)
+            v4 = cp.recovery_candidates(path, version=4, now=now)
+            self.assertEqual([item["ip"] for item in v4], ["104.16.0.1"])
+            self.assertEqual(v4[0]["carriers"], ["CU"])
+            self.assertEqual(v4[0]["colo"], "HKG")
+            self.assertEqual(v4[0]["last_at"], "2026-12-16T01:00:00+00:00")
+            v6 = cp.recovery_candidates(path, version=6, now=now)
+            self.assertEqual([item["ip"] for item in v6], ["2606:4700::1"])
 
     def test_compact_keeps_latest_per_probe(self):
         records = [

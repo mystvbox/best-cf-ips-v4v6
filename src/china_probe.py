@@ -8,9 +8,12 @@ eyeball-network 探针上访问 ``https://www.cloudflare.com/cdn-cgi/trace``，
 - 同一运营商至少 2 个不同探针成功；
 - 该运营商 TCP RTT 中位数 <= 300ms。
 
-历史证据保留 7 天，每轮优先测新种子和未测过的源候选，并按比例轮换复测
-种子保护池（前 SEED_ROTATION_LIMIT 个种子），避免重复消耗额度。没有
-Globalping 额度时不会阻塞主流程，直接使用已有历史或源数据。
+历史证据保留 7 天，按以下顺序安排本轮探测预算：
+- 未测过的本机前 20 种子（新加入的本地优选立即实测）；
+- 已测过但仍有运营商探针不足 2 个的候选补测（前 20 种子优先，其次成功且 RTT <=300ms 优先）；
+- 全部本机种子按“最久未测 + 本地顺序”轮换验证（不再限制前 40 条）；
+- 超过 96 小时的历史合格证据复测，避免到 7 天过期时消失；
+- 剩余预算给未测过的新鲜源 / 恢复候选。
 
 参考：Globalping API（https://globalping.io/docs/api.globalping.io），
 以及 cmliu/edgetunnel 生态里「分运营商验证」的思路。
@@ -18,6 +21,7 @@ Globalping 额度时不会阻塞主流程，直接使用已有历史或源数据
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import statistics
@@ -51,9 +55,9 @@ KEEP_HOURS = 168          # 国内证据有效期：7 天
 MIN_PROBES_PER_ISP = 2    # 同一运营商至少 2 个不同探针
 MAX_RTT_MS = 300.0        # 运营商 TCP RTT 中位数上限
 MAX_RECORDS = 6000        # 历史记录上限，防止仓库无限膨胀
-SEED_ROTATION_LIMIT = 40  # 种子保护池：除前 20 主力外，旧种子也入池并轮换复测
+REVALIDATE_HOURS = 96     # 历史合格证据超过 96 小时安排复测
 DEFAULT_BUDGET_V4 = 24
-DEFAULT_BUDGET_V6 = 8
+DEFAULT_BUDGET_V6 = 14
 DEFAULT_TIMEOUT = 30.0
 
 
@@ -289,6 +293,58 @@ def _carrier_qualified(row: dict, carrier: str) -> bool:
     return bool((row.get("china_carrier_qualified") or {}).get(carrier))
 
 
+def recovery_candidates(history_path: Path, version=None, now=None):
+    """返回 7 天历史里至少有一个运营商实测合格的 IP。
+
+    ``version`` 为 4 或 6 时只返回对应协议。结果按 IP 排序，每项包含
+    ``ip``、``colo``（合格线路中较快探针的落地）、``carriers``（合格运营商）
+    和 ``last_at``（最近一次记录时间），供托管扫描构建恢复池。
+    """
+    now = now or datetime.now(timezone.utc)
+    history = _load_history(Path(history_path))
+    records = _fresh_records(history, now)
+    by_ip = {}
+    for record in records:
+        ip = str(record.get("ip") or "").strip()
+        if ip:
+            by_ip.setdefault(ip, []).append(record)
+
+    result = []
+    for ip, samples in by_ip.items():
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if version is not None and addr.version != version:
+            continue
+        by_isp = {}
+        for sample in samples:
+            isp = str(sample.get("isp") or "").upper()
+            if isp:
+                by_isp.setdefault(isp, []).append(sample)
+        statuses = {
+            carrier: carrier_status(by_isp.get(carrier, []))
+            for carrier in CARRIERS
+        }
+        qualified = [carrier for carrier in CARRIERS if statuses[carrier]["qualified"]]
+        if not qualified:
+            continue
+        best = None
+        for carrier in qualified:
+            status = statuses[carrier]
+            rtt = status["rtt_ms"] if status["rtt_ms"] is not None else 999999.0
+            if best is None or rtt < best[0]:
+                best = (rtt, status["colo"])
+        result.append({
+            "ip": addr.compressed,
+            "colo": (best[1] if best and best[1] else ""),
+            "carriers": qualified,
+            "last_at": max(str(sample.get("at") or "") for sample in samples),
+        })
+    result.sort(key=lambda item: item["ip"])
+    return result
+
+
 def _rtt(row: dict, carrier: str):
     value = row.get("china_{}_rtt_ms".format(carrier.lower()))
     return float(value) if value is not None else None
@@ -299,84 +355,170 @@ def _rtt(row: dict, carrier: str):
 # ---------------------------------------------------------------------------
 
 
-def _select_targets(rows: list, records: list, budget: int):
+def _select_targets(rows: list, records: list, budget: int, now=None):
     """选择本轮探测目标。
 
-    预算分配：
-    1. 从未测过的种子前 20 优先验证（新加入的主力种子立即实测）；
-    2. 至少 1/3 预算留给种子保护池（前 SEED_ROTATION_LIMIT 个种子，最久未测优先），
-       让被挤出前 20 的旧种子也能轮换复测，不会被源源不断的新鲜源候选饿死；
-    3. 其余预算给新鲜源候选（未测过优先），不够再回填种子池与更靠后的种子。
+    优先级：
+    1. 未测过的本机前 20 种子（新加入的本地优选立即实测）；
+    2. 已测过但仍有运营商探针不足 2 个的候选补测（前 20 种子优先，其次成功且 <=300ms 优先）；
+    3. 全部本机种子按最久未测 + 本地顺序轮换（不再限制前 40 条）；
+    4. 国内证据接近 96 小时的历史合格候选复测，避免 7 天过期后消失；
+    5. 其余预算给未测过的新鲜源 / 恢复候选。
+
+    本地种子保护名额为总预算的一半；剩余名额优先给缺探针补测和过期复测，
+    最后才给全新候选。
     """
+    now = now or datetime.now(timezone.utc)
     last_tested = {}
+    by_ip = {}
     for record in records:
         ip = str(record.get("ip") or "")
+        if not ip:
+            continue
+        by_ip.setdefault(ip, []).append(record)
         at = _parse_time(record.get("at", ""))
-        if ip and at and (ip not in last_tested or at > last_tested[ip]):
+        if at and (ip not in last_tested or at > last_tested[ip]):
             last_tested[ip] = at
     oldest = datetime.min.replace(tzinfo=timezone.utc)
+    stale_before = now - timedelta(hours=REVALIDATE_HOURS)
 
-    def seed_key(row):
-        return (
-            last_tested.get(row["ip"], oldest),
-            row.get("seed_order") if row.get("seed_order") is not None else 99999,
-            row["ip"],
-        )
-
-    def fresh_key(row):
-        return (
-            last_tested.get(row["ip"], oldest),
-            row.get("source_rank", 9),
-            row.get("latency") if row.get("latency") is not None else 9999.0,
-            row["ip"],
-        )
+    profiles = {}
+    for row in rows:
+        ip = row["ip"]
+        by_isp = {}
+        for sample in by_ip.get(ip, []):
+            isp = str(sample.get("isp") or "").upper()
+            if isp:
+                by_isp.setdefault(isp, []).append(sample)
+        statuses = {
+            carrier: carrier_status(by_isp.get(carrier, []))
+            for carrier in CARRIERS
+        }
+        partial = False
+        promising = False
+        if by_isp:
+            for carrier in CARRIERS:
+                status = statuses[carrier]
+                if status["probe_count"] < MIN_PROBES_PER_ISP:
+                    partial = True
+                    if (status["success_probe_count"] > 0
+                            and status["rtt_ms"] is not None
+                            and status["rtt_ms"] <= MAX_RTT_MS):
+                        promising = True
+        qualified_any = any(statuses[carrier]["qualified"] for carrier in CARRIERS)
+        profiles[ip] = (partial, promising, qualified_any)
 
     urgent = []
+    retest = []
     rotation = []
-    fresh = []
-    tail = []
+    refresh = []
+    fresh_new = []
     for row in rows:
+        ip = row["ip"]
         order = row.get("seed_order")
-        if order is None:
-            fresh.append(row)
-        elif order < 20 and row["ip"] not in last_tested:
+        partial, _, qualified_any = profiles[ip]
+        tested = ip in last_tested
+        if order is not None and order < 20 and not tested:
             urgent.append(row)
-        elif order < SEED_ROTATION_LIMIT:
+            continue
+        if order is not None:
             rotation.append(row)
         else:
-            tail.append(row)
-    urgent.sort(key=seed_key)
-    rotation.sort(key=seed_key)
-    fresh.sort(key=fresh_key)
-    tail.sort(key=seed_key)
+            if not tested:
+                fresh_new.append(row)
+            if qualified_any and tested and last_tested[ip] <= stale_before:
+                refresh.append(row)
+        if partial:
+            retest.append(row)
+
+    def seed_tie(row):
+        if row.get("seed_order") is not None:
+            return (0, row.get("seed_order", 99999))
+        if row.get("source") == "recovery":
+            return (1, 99999)
+        return (2, 99999)
+
+    urgent.sort(key=lambda row: (
+        row.get("seed_order") if row.get("seed_order") is not None else 99999,
+        row["ip"],
+    ))
+    retest.sort(key=lambda row: (
+        0 if (row.get("seed_order") is not None
+              and row.get("seed_order") < 20
+              and profiles[row["ip"]][0]) else 1,
+        0 if profiles[row["ip"]][1] else 1,
+        last_tested.get(row["ip"], oldest),
+        seed_tie(row),
+        row.get("source_rank", 9),
+        row["ip"],
+    ))
+    rotation.sort(key=lambda row: (
+        last_tested.get(row["ip"], oldest),
+        row.get("seed_order") if row.get("seed_order") is not None else 99999,
+        row["ip"],
+    ))
+    refresh.sort(key=lambda row: (
+        last_tested.get(row["ip"], oldest),
+        row.get("source_rank", 9),
+        row["ip"],
+    ))
+    fresh_new.sort(key=lambda row: (
+        last_tested.get(row["ip"], oldest),
+        row.get("source_rank", 9),
+        row.get("latency") if row.get("latency") is not None else 9999.0,
+        row["ip"],
+    ))
 
     selected = []
     seen = set()
 
-    def take(candidates, limit):
+    def take(candidates, count):
+        added = 0
         for row in candidates:
-            if len(selected) >= limit or row["ip"] in seen:
+            if added >= count or len(selected) >= budget:
+                break
+            if row["ip"] in seen:
                 continue
             seen.add(row["ip"])
             selected.append(row)
-        return selected
+            added += 1
+        return added
 
     take(urgent, budget)
     if len(selected) >= budget:
         return selected[:budget]
 
-    # 种子保护池至少拿到 1/3 总预算（新主力种子已占用的名额算在内）。
-    seed_quota = max(budget // 3, len(selected))
-    reserve = min(len(rotation), seed_quota - len(selected))
-    take(rotation[:reserve], budget)
-    rotation = rotation[reserve:]
+    retest_quota = max(1, budget // 4) if budget >= 4 else 1
+    seed_quota = max(1, (budget + 1) // 2)
+    refresh_quota = max(1, budget // 6) if budget >= 6 else 1
 
+    def seed_count():
+        return sum(1 for row in selected if row.get("seed_order") is not None)
+
+    seed_need = max(0, seed_quota - seed_count())
+    room_for_retest = max(0, budget - len(selected) - seed_need)
+    take(retest, min(retest_quota, room_for_retest))
+
+    seed_need = max(0, seed_quota - seed_count())
+    take(rotation, seed_need)
+    take(refresh, refresh_quota)
+    take(fresh_new, budget - len(selected))
+
+    # 某些分类候选不足时把剩余名额让给其他本地种子 / 补测 / 复测。
     if len(selected) < budget:
-        take(fresh, budget)
+        take(retest, budget - len(selected))
     if len(selected) < budget:
-        take(rotation, budget)
+        take(refresh, budget - len(selected))
     if len(selected) < budget:
-        take(tail, budget)
+        take(rotation, budget - len(selected))
+    if len(selected) < budget:
+        other = [row for row in rows if row["ip"] not in seen]
+        other.sort(key=lambda row: (
+            last_tested.get(row["ip"], oldest),
+            row.get("source_rank", 9),
+            row["ip"],
+        ))
+        take(other, budget - len(selected))
     return selected[:budget]
 
 
@@ -527,6 +669,7 @@ def apply_china_probes(
             row["china_{}_rtt_ms".format(carrier.lower())] = status["rtt_ms"]
             row["china_{}_qualified".format(carrier.lower())] = status["qualified"]
             row["china_{}_tested".format(carrier.lower())] = status["probe_count"] > 0
+            row["china_{}_probes".format(carrier.lower())] = status["probe_count"]
             row["china_{}_success_probes".format(carrier.lower())] = status["success_probe_count"]
 
         qualified = {carrier: statuses[carrier]["qualified"] for carrier in CARRIERS}

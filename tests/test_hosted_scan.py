@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -95,7 +97,7 @@ class CloudflareNetsTest(unittest.TestCase):
 
 
 class ChinaPoolTest(unittest.TestCase):
-    def test_keeps_extended_seed_pool_before_fresh(self):
+    def test_keeps_all_local_seeds_before_fresh(self):
         rows = []
         for order in range(45):
             rows.append({"ip": "10.0.0.{}".format(order), "source": "seed", "seed_order": order})
@@ -105,12 +107,157 @@ class ChinaPoolTest(unittest.TestCase):
         pool = hs.china_pool(rows, 150)
         self.assertEqual(len(pool), 150)
         seeds = [row for row in pool if row["source"] == "seed"]
-        self.assertEqual([row["seed_order"] for row in seeds], list(range(40)))
-        self.assertEqual(sum(1 for row in pool if row["source"] != "seed"), 110)
+        self.assertEqual([row["seed_order"] for row in seeds], list(range(45)))
+        self.assertEqual(sum(1 for row in pool if row["source"] != "seed"), 105)
 
     def test_respects_pool_limit(self):
         rows = [{"ip": "10.0.0.{}".format(i), "source": "seed", "seed_order": i} for i in range(60)]
         self.assertEqual(len(hs.china_pool(rows, 30)), 30)
+
+
+class RecoveryRowsTest(unittest.TestCase):
+    def test_load_recovery_rows_only_qualified_and_missing(self):
+        history = {"records": [
+            {"ip": "104.16.0.1", "isp": "CU", "probe_key": "cu-a", "ok": True,
+             "rtt_ms": 100.0, "colo": "HKG", "at": "2026-12-16T00:00:00+00:00"},
+            {"ip": "104.16.0.1", "isp": "CU", "probe_key": "cu-b", "ok": True,
+             "rtt_ms": 120.0, "colo": "HKG", "at": "2026-12-16T01:00:00+00:00"},
+            {"ip": "104.16.0.2", "isp": "CU", "probe_key": "cu-a", "ok": True,
+             "rtt_ms": 100.0, "colo": "HKG", "at": "2026-12-16T00:00:00+00:00"},
+            {"ip": "104.16.0.2", "isp": "CU", "probe_key": "cu-b", "ok": True,
+             "rtt_ms": 120.0, "colo": "HKG", "at": "2026-12-16T01:00:00+00:00"},
+            {"ip": "104.16.0.3", "isp": "CT", "probe_key": "ct-a", "ok": True,
+             "rtt_ms": 100.0, "colo": "SJC", "at": "2026-12-01T00:00:00+00:00"},
+            {"ip": "104.16.0.3", "isp": "CT", "probe_key": "ct-b", "ok": True,
+             "rtt_ms": 120.0, "colo": "SJC", "at": "2026-12-01T01:00:00+00:00"},
+        ]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history-v4.json"
+            path.write_text(json.dumps(history), encoding="utf-8")
+            rows = hs.load_recovery_rows(
+                path, 4, {"104.16.0.2"},
+                now=datetime(2026, 12, 17, tzinfo=timezone.utc))
+        self.assertEqual([row["ip"] for row in rows], ["104.16.0.1"])
+        row = rows[0]
+        self.assertEqual(row["source"], "recovery")
+        self.assertEqual(row["version"], 4)
+        self.assertEqual(row["carriers"], ["CU"])
+        self.assertEqual(row["port"], 443)
+
+
+class RankingCompetitionTest(unittest.TestCase):
+    def _qualified(self, row, carriers=("CU", "CT", "CM")):
+        row["china_tested_isps"] = len(carriers)
+        row["china_any_qualified"] = bool(carriers)
+        for carrier in ("CU", "CT", "CM"):
+            qualified = carrier in carriers
+            row["china_{}_qualified".format(carrier.lower())] = qualified
+            row["china_{}_tested".format(carrier.lower())] = qualified
+            row["china_{}_probes".format(carrier.lower())] = 2 if qualified else 0
+        return row
+
+    def _seed(self, order, ip):
+        return hs.make_row(ip, 4, "seed", 0, seed_order=order)
+
+    def test_valid_local_seed_stays_ahead_of_qualified_fresh(self):
+        seed = self._qualified(self._seed(0, "104.16.0.1"))
+        fresh = self._qualified(hs.make_row("104.16.0.2", 4, "wetest", 1, latency=5.0))
+        fresh["seed_order"] = None
+        ranked = hs.rank_rows([fresh, seed], "CU", 20)
+        self.assertEqual([row["ip"] for row in ranked], ["104.16.0.1", "104.16.0.2"])
+
+    def test_failed_top_seed_is_replaced_by_qualified_candidate(self):
+        rows = []
+        for order in range(20):
+            ip = "104.16.0.{}".format(order + 1)
+            row = self._seed(order, ip)
+            if order == 3:
+                row["china_tested_isps"] = 3
+                row["china_any_qualified"] = True
+                for carrier, qualified in (("cu", False), ("ct", True), ("cm", True)):
+                    row["china_{}_qualified".format(carrier)] = qualified
+                    row["china_{}_tested".format(carrier)] = True
+                    row["china_{}_probes".format(carrier)] = 2
+            else:
+                self._qualified(row)
+            rows.append(row)
+        challenger = self._qualified(hs.make_row("104.16.0.200", 4, "wetest", 1, latency=5.0))
+        rows.append(challenger)
+        ranked = hs.rank_rows(rows, "CU", 20)
+        top20 = ranked[:20]
+        self.assertIn("104.16.0.200", [row["ip"] for row in top20])
+        self.assertNotIn("104.16.0.4", [row["ip"] for row in top20])
+        self.assertEqual(top20[-1]["ip"], "104.16.0.200")
+
+    def test_partial_preferred_probe_keeps_local_priority(self):
+        seed = self._seed(0, "104.16.0.1")
+        seed.update({
+            "china_tested_isps": 1,
+            "china_any_qualified": False,
+            "china_cu_tested": True,
+            "china_cu_qualified": False,
+            "china_cu_probes": 1,
+            "china_ct_probes": 0,
+            "china_cm_probes": 0,
+        })
+        fresh = self._qualified(hs.make_row("104.16.0.2", 4, "wetest", 1, latency=5.0))
+        ranked = hs.rank_rows([fresh, seed], "CU", 20)
+        self.assertEqual(ranked[0]["ip"], "104.16.0.1")
+
+    def test_all_mode_keeps_grace_until_probes_complete(self):
+        seed = self._seed(0, "104.16.0.1")
+        seed.update({
+            "china_tested_isps": 1,
+            "china_any_qualified": False,
+            "china_cu_tested": True,
+            "china_cu_qualified": False,
+            "china_cu_probes": 1,
+            "china_ct_probes": 0,
+            "china_cm_probes": 0,
+        })
+        fresh = self._qualified(hs.make_row("104.16.0.2", 4, "wetest", 1, latency=5.0))
+        ranked = hs.rank_rows([fresh, seed], "", 20)
+        self.assertEqual(ranked[0]["ip"], "104.16.0.1")
+
+    def test_all_carriers_failed_seed_yields_to_qualified(self):
+        seed = self._seed(0, "104.16.0.1")
+        seed.update({
+            "china_tested_isps": 3,
+            "china_any_qualified": False,
+            "china_cu_tested": True,
+            "china_cu_qualified": False,
+            "china_cu_probes": 2,
+            "china_ct_tested": True,
+            "china_ct_qualified": False,
+            "china_ct_probes": 2,
+            "china_cm_tested": True,
+            "china_cm_qualified": False,
+            "china_cm_probes": 2,
+        })
+        fresh = self._qualified(hs.make_row("104.16.0.2", 4, "wetest", 1, latency=5.0))
+        ranked = hs.rank_rows([seed, fresh], "", 20)
+        self.assertEqual(ranked[0]["ip"], "104.16.0.2")
+
+    def test_new_untested_seed_keeps_grace_priority(self):
+        seed = self._seed(0, "104.16.0.1")
+        fresh = self._qualified(hs.make_row("104.16.0.2", 4, "wetest", 1, latency=5.0))
+        ranked = hs.rank_rows([fresh, seed], "CU", 20)
+        self.assertEqual(ranked[0]["ip"], "104.16.0.1")
+
+    def test_local_seed_order_independent_of_input_and_history(self):
+        seed0 = self._qualified(self._seed(0, "104.16.0.1"))
+        seed1 = self._qualified(self._seed(1, "104.16.0.2"))
+        late = self._seed(25, "104.16.0.25")
+        fresh = self._qualified(hs.make_row("104.16.0.200", 4, "wetest", 1, latency=5.0))
+        fresh["seed_order"] = None
+        ranked = hs.rank_rows([fresh, seed1, late, seed0], "CU", 20)
+        self.assertEqual(
+            [row["ip"] for row in ranked],
+            ["104.16.0.1", "104.16.0.2", "104.16.0.200", "104.16.0.25"],
+        )
+        self.assertEqual(seed0["seed_priority"], 0)
+        self.assertEqual(seed1["seed_priority"], 0)
+        self.assertEqual(late["seed_priority"], 1)
 
 
 class SeedLiveRankTest(unittest.TestCase):
