@@ -41,6 +41,13 @@ on:
         description: "跳过 runner 可达性复验（不建议）"
         type: boolean
         default: false
+      source:
+        description: "触发来源（Watchdog 自动补跑时传入 watchdog，手动运行保持 manual）"
+        type: choice
+        options:
+          - manual
+          - watchdog
+        default: manual
 
 concurrency:
   group: cf-ip-update
@@ -60,17 +67,40 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Skip duplicate scheduled or watchdog run
+        id: guard
+        shell: bash
+        env:
+          TRIGGER_SOURCE: ${{ inputs.source || 'manual' }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" != "schedule" && "${TRIGGER_SOURCE}" != "watchdog" ]]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          LAST_UPDATE="$(git log -1 --format=%ct -- docs/updated.txt 2>/dev/null || true)"
+          NOW="$(date +%s)"
+          if [[ -n "${LAST_UPDATE}" ]] && (( NOW - LAST_UPDATE < 1800 )); then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "最近 30 分钟内已发布过结果，跳过本次重复的定时/补跑扫描。"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Setup Python
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Run unit tests
+        if: steps.guard.outputs.skip != 'true'
         env:
           PYTHONIOENCODING: utf-8
         run: python -m unittest discover -s tests -v
 
       - name: Generate lists
+        if: steps.guard.outputs.skip != 'true'
         env:
           PYTHONIOENCODING: utf-8
           # 可选：在仓库 Settings -> Secrets 里配置，免费额度从 250/h 提升。
@@ -85,15 +115,17 @@ jobs:
             ${{ inputs.no_validate && '--no-validate' || '' }}
 
       - name: Validate output
+        if: steps.guard.outputs.skip != 'true'
         run: python scripts/validate_outputs.py
 
       - name: Publish update timestamp for Pages
+        if: steps.guard.outputs.skip != 'true'
         run: |
           mkdir -p docs
           head -n 1 best-cf-ip-scanned-top20.txt > docs/updated.txt
 
       - name: Upload diagnostics
-        if: always()
+        if: always() && steps.guard.outputs.skip != 'true'
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
@@ -104,8 +136,10 @@ jobs:
             best-cf-ip*-scanned-top*.txt
             china-*.txt
           if-no-files-found: ignore
+          retention-days: 14
 
       - name: Commit results
+        if: steps.guard.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail

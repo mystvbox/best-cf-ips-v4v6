@@ -62,8 +62,17 @@ DEFAULT_TIMEOUT = 30.0
 # ---------------------------------------------------------------------------
 
 
+def _normalize_token(value: str) -> str:
+    token = str(value or "").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    return token
+
+
 def _token() -> str:
-    return (os.getenv("GLOBALPING_TOKEN") or os.getenv("GLOBALPING_API_TOKEN") or "").strip()
+    return _normalize_token(
+        os.getenv("GLOBALPING_TOKEN") or os.getenv("GLOBALPING_API_TOKEN") or ""
+    )
 
 
 def _request(url: str, *, method: str = "GET", body=None, timeout: float = 15.0):

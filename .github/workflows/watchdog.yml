@@ -1,0 +1,96 @@
+name: CF-IP Scheduled Watchdog
+
+# 每 15 分钟检查一次主扫描是否超时未更新；仅在确实超时且空闲时补跑。
+# 只使用仓库自带的 GITHUB_TOKEN，不需要额外账号或密钥。
+
+on:
+  schedule:
+    - cron: "0,15,30,45 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: cf-ip-watchdog
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout latest published results
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Check whether the last result is overdue
+        id: freshness
+        shell: bash
+        run: |
+          set -euo pipefail
+          LAST_UPDATE="$(git log -1 --format=%ct -- docs/updated.txt 2>/dev/null || true)"
+          NOW="$(date +%s)"
+          if [[ -z "${LAST_UPDATE}" ]]; then
+            AGE=99999999
+          else
+            AGE=$((NOW - LAST_UPDATE))
+          fi
+          echo "Last published update age: ${AGE}s"
+          # 主扫描每 4 小时一班；留 15 分钟宽容时间，超过 4h15m 才补跑。
+          if (( AGE < 15300 )); then
+            echo "due=false" >> "$GITHUB_OUTPUT"
+            echo "上次发布未超过 4 小时 15 分钟，无需补跑。"
+          else
+            echo "due=true" >> "$GITHUB_OUTPUT"
+            echo "上次发布已超时，检查主扫描是否已在运行。"
+          fi
+
+      - name: Check whether the main scan is already queued or running
+        if: steps.freshness.outputs.due == 'true'
+        id: active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTIVE_COUNT="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/scan-hosted.yml/runs?per_page=30" --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "requested")] | length')"
+          echo "Active main workflow runs: ${ACTIVE_COUNT}"
+          if (( ACTIVE_COUNT > 0 )); then
+            echo "active=true" >> "$GITHUB_OUTPUT"
+            echo "主扫描已在排队或运行，无需补跑。"
+          else
+            echo "active=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply a one-hour cooldown after a failed scan
+        if: steps.freshness.outputs.due == 'true' && steps.active.outputs.active == 'false'
+        id: cooldown
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          LAST_FAILURE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/scan-hosted.yml/runs?per_page=30" --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral" and .conclusion != "cancelled") | .updated_at | fromdateiso8601] | max // 0')"
+          NOW="$(date +%s)"
+          if (( LAST_FAILURE > 0 && NOW - LAST_FAILURE < 3600 )); then
+            echo "cooldown=true" >> "$GITHUB_OUTPUT"
+            echo "最近 1 小时内有失败记录，等待冷却后再补跑。"
+          else
+            echo "cooldown=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dispatch an overdue scan
+        if: steps.freshness.outputs.due == 'true' && steps.active.outputs.active == 'false' && steps.cooldown.outputs.cooldown == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/workflows/scan-hosted.yml/dispatches" \
+            -f ref=main \
+            -f 'inputs[source]=watchdog'
+          echo "Dispatched the overdue hosted scan through workflow_dispatch."

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -105,6 +107,29 @@ class CarrierStatusTest(unittest.TestCase):
         status = cp.carrier_status(samples)
         self.assertFalse(status["qualified"])
         self.assertEqual(status["success_probe_count"], 1)
+
+
+class TokenTest(unittest.TestCase):
+    def test_normalize_token_strips_bearer_prefix(self):
+        self.assertEqual(cp._normalize_token(" Bearer abc123 "), "abc123")
+        self.assertEqual(cp._normalize_token("bearer   xyz"), "xyz")
+        self.assertEqual(cp._normalize_token("abc123"), "abc123")
+
+    def test_token_env_priority_and_normalization(self):
+        with mock.patch.dict(
+            os.environ,
+            {"GLOBALPING_TOKEN": "Bearer token-a", "GLOBALPING_API_TOKEN": "token-b"},
+            clear=False,
+        ):
+            self.assertEqual(cp._token(), "token-a")
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("GLOBALPING_TOKEN", "GLOBALPING_API_TOKEN")
+        }
+        env["GLOBALPING_API_TOKEN"] = "bearer token-b"
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(cp._token(), "token-b")
 
 
 class SelectionTest(unittest.TestCase):

@@ -71,7 +71,7 @@ https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-to
 ## 更新机制
 
 1. 抓取 WeTest、4ce、HostMonit、联通 termux、BestCFip 的国内实测候选；
-2. 用 Cloudflare 官方网段过滤；
+2. 用 Cloudflare 官方网段过滤（优先官方 JSON API，失败时回退官网文本接口和内置副本）；
 3. 对 IPv4 做 TCP + TLS + HTTP 可达性复验，只淘汰死 IP；
 4. 用 Globalping 中国电信/联通/移动 eyeball 探针复测头部候选：同一运营商至少 2 个不同探针成功、TCP RTT 中位数 ≤300ms 才算合格；
 5. 按「本机 seed 前 20 > 国内实测 > 线路 > colo > 延迟」排序输出；
@@ -80,6 +80,8 @@ https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-to
 `seed/` 保存了本机实测快照，每个协议前 20 个固定占据榜首，所以榜单头部仍然是你家宽带的效果。
 
 每 4 小时自动运行一次（北京时间 01:16 / 05:16 / 09:16 / 13:16 / 17:16 / 21:16）。GitHub 定时任务高峰期会延迟几分钟到几小时，个别时段甚至可能被跳过，属正常现象；以 Actions 运行记录为准。
+
+主扫描之外还有一个 `CF-IP Scheduled Watchdog` 工作流，每 15 分钟检查一次 `docs/updated.txt` 的最后发布时间：如果结果已超过 4 小时 15 分钟未更新、主工作流当前没有排队或运行中的任务，且最近 1 小时内没有失败记录，就通过 `workflow_dispatch` 自动补跑一轮。主工作流对定时和 Watchdog 触发带有 30 分钟防重复保护，不会重复扫描。Watchdog 只使用仓库自带的 `GITHUB_TOKEN`，不需要额外密钥。
 
 ## 部署
 

@@ -66,6 +66,7 @@ BESTCFIP_URLS = {
     ),
 }
 
+CF_IPS_API_URL = "https://api.cloudflare.com/client/v4/ips"
 CF_V4_URL = "https://www.cloudflare.com/ips-v4"
 CF_V6_URL = "https://www.cloudflare.com/ips-v6"
 
@@ -452,29 +453,66 @@ def parse_seed(path: Path, version: int):
 # ---------------------------------------------------------------------------
 
 
+def _parse_cf_net_lines(lines, version):
+    nets = []
+    for line in lines:
+        line = str(line).strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            net = ipaddress.ip_network(line, strict=False)
+        except ValueError:
+            continue
+        if net.version == version:
+            nets.append(net)
+    return nets
+
+
+def _parse_cf_api_nets(payload, version):
+    key = "ipv4_cidrs" if version == 4 else "ipv6_cidrs"
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise ValueError("Cloudflare IP API 返回未成功")
+    result = payload.get("result") or {}
+    cidrs = result.get(key)
+    if not isinstance(cidrs, list) or not cidrs:
+        raise ValueError("缺少 {}".format(key))
+    nets = _parse_cf_net_lines(cidrs, version)
+    if not nets:
+        raise ValueError("{} 无有效网段".format(key))
+    return nets
+
+
 def load_cf_nets():
+    """优先用 Cloudflare 官方 JSON API 获取网段，失败时回退文本接口和内置副本。"""
+    api_payload = None
+    try:
+        api_payload = json.loads(
+            http_get(CF_IPS_API_URL, timeout=15, retries=2).decode("utf-8", "replace")
+        )
+    except Exception as exc:
+        warn("刷新 Cloudflare 官方 API 网段失败（{}），回退文本接口/内置副本".format(exc))
+
     nets = {4: [], 6: []}
     for version, url, fallback in (
         (4, CF_V4_URL, DATA / "cf_ips_v4.txt"),
         (6, CF_V6_URL, DATA / "cf_ips_v6.txt"),
     ):
-        text = None
-        try:
-            text = http_get(url, timeout=15, retries=2).decode("utf-8", "replace")
-        except Exception as exc:
-            warn("刷新 Cloudflare IPv{} 网段失败（{}），使用内置副本".format(version, exc))
-        if not text and fallback.exists():
-            text = read_text(fallback)
-        for line in (text or "").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
+        if api_payload is not None:
             try:
-                net = ipaddress.ip_network(line, strict=False)
-            except ValueError:
-                continue
-            if net.version == version:
-                nets[version].append(net)
+                nets[version] = _parse_cf_api_nets(api_payload, version)
+            except ValueError as exc:
+                warn("Cloudflare 官方 API 的 IPv{} 网段不可用（{}），回退文本接口".format(version, exc))
+        if not nets[version]:
+            text = None
+            try:
+                text = http_get(url, timeout=15, retries=2).decode("utf-8", "replace")
+            except Exception as exc:
+                warn("刷新 Cloudflare IPv{} 文本网段失败（{}），使用内置副本".format(version, exc))
+            if text:
+                nets[version] = _parse_cf_net_lines(text.splitlines(), version)
+            if not nets[version] and fallback.exists():
+                warn("Cloudflare IPv{} 文本网段为空，使用内置副本".format(version))
+                nets[version] = _parse_cf_net_lines(read_text(fallback).splitlines(), version)
         if not nets[version]:
             raise RuntimeError("Cloudflare IPv{} 网段为空".format(version))
     log("Cloudflare 官方网段: IPv4 {} 条, IPv6 {} 条".format(len(nets[4]), len(nets[6])))

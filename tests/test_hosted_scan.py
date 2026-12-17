@@ -2,13 +2,96 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import hosted_scan as hs  # noqa: E402
+
+
+class CloudflareNetsTest(unittest.TestCase):
+    def test_parse_api_payload(self):
+        payload = {
+            "success": True,
+            "result": {
+                "ipv4_cidrs": ["104.16.0.0/13", "172.64.0.0/13"],
+                "ipv6_cidrs": ["2606:4700::/32"],
+            },
+        }
+        v4 = hs._parse_cf_api_nets(payload, 4)
+        v6 = hs._parse_cf_api_nets(payload, 6)
+        self.assertEqual([str(net) for net in v4], ["104.16.0.0/13", "172.64.0.0/13"])
+        self.assertEqual([str(net) for net in v6], ["2606:4700::/32"])
+
+    def test_parse_api_payload_rejects_invalid(self):
+        with self.assertRaises(ValueError):
+            hs._parse_cf_api_nets({"success": False, "result": {}}, 4)
+        with self.assertRaises(ValueError):
+            hs._parse_cf_api_nets({"success": True, "result": {"ipv4_cidrs": []}}, 4)
+        with self.assertRaises(ValueError):
+            hs._parse_cf_api_nets({"success": True, "result": {"ipv4_cidrs": ["bad"]}}, 4)
+
+    def test_load_cf_nets_prefers_api(self):
+        payload = {
+            "success": True,
+            "result": {
+                "ipv4_cidrs": ["104.16.0.0/13"],
+                "ipv6_cidrs": ["2606:4700::/32"],
+            },
+        }
+        calls = []
+
+        def fake_http_get(url, timeout=15, retries=2):
+            calls.append(url)
+            if url == hs.CF_IPS_API_URL:
+                return json.dumps(payload).encode("utf-8")
+            raise AssertionError("API 成功时不应请求 " + url)
+
+        with mock.patch.object(hs, "http_get", fake_http_get), \
+                mock.patch.object(hs, "log"), mock.patch.object(hs, "warn"):
+            nets = hs.load_cf_nets()
+        self.assertEqual(calls, [hs.CF_IPS_API_URL])
+        self.assertEqual([str(net) for net in nets[4]], ["104.16.0.0/13"])
+        self.assertEqual([str(net) for net in nets[6]], ["2606:4700::/32"])
+
+    def test_load_cf_nets_api_missing_family_falls_back_to_text(self):
+        payload = {"success": True, "result": {"ipv4_cidrs": ["104.16.0.0/13"]}}
+        calls = []
+
+        def fake_http_get(url, timeout=15, retries=2):
+            calls.append(url)
+            if url == hs.CF_IPS_API_URL:
+                return json.dumps(payload).encode("utf-8")
+            if url == hs.CF_V6_URL:
+                return b"2606:4700::/32\n"
+            raise AssertionError("unexpected url " + url)
+
+        with mock.patch.object(hs, "http_get", fake_http_get), \
+                mock.patch.object(hs, "log"), mock.patch.object(hs, "warn"):
+            nets = hs.load_cf_nets()
+        self.assertEqual([str(net) for net in nets[4]], ["104.16.0.0/13"])
+        self.assertEqual([str(net) for net in nets[6]], ["2606:4700::/32"])
+        self.assertEqual(calls, [hs.CF_IPS_API_URL, hs.CF_V6_URL])
+
+    def test_load_cf_nets_uses_builtin_when_all_remote_fail(self):
+        calls = []
+
+        def fake_http_get(url, timeout=15, retries=2):
+            calls.append(url)
+            raise OSError("network down")
+
+        with mock.patch.object(hs, "http_get", fake_http_get), \
+                mock.patch.object(hs, "log"), mock.patch.object(hs, "warn"):
+            nets = hs.load_cf_nets()
+        self.assertEqual(calls, [hs.CF_IPS_API_URL, hs.CF_V4_URL, hs.CF_V6_URL])
+        self.assertTrue(nets[4])
+        self.assertTrue(nets[6])
+        self.assertTrue(all(net.version == 4 for net in nets[4]))
+        self.assertTrue(all(net.version == 6 for net in nets[6]))
 
 
 class ChinaPoolTest(unittest.TestCase):
