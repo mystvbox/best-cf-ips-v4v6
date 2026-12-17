@@ -36,7 +36,7 @@ from scan import (
     read_text,
     warn,
 )
-from china_probe import apply_china_probes
+from china_probe import SEED_ROTATION_LIMIT, apply_china_probes
 
 DEFAULT_COUNTS = (20, 50, 100)
 BEIJING = timezone(timedelta(hours=8))
@@ -576,13 +576,19 @@ def china_rank(row, preferred: str) -> int:
 
 
 def seed_live_rank(row, preferred: str) -> int:
-    """种子前 20 内部：国内探针发现优先线路不合格时降权，但不让出种子区。"""
+    """种子前 20 内部：优先线路实测不合格才降权；该线路本轮未测到不算失败。"""
     if row.get("seed_priority") != 0:
         return 0
     if not row.get("china_tested_isps"):
         return 0
-    if preferred and row.get("china_{}_qualified".format(preferred.lower())):
-        return 0
+    if preferred:
+        if row.get("china_{}_qualified".format(preferred.lower())):
+            return 0
+        # 某运营商这轮没有探针结果（例如 CU 探针缺数据）不等于不合格，
+        # 其它线路已实测合格时仍按种子顺序保留，避免新种子被误降权。
+        if (not row.get("china_{}_tested".format(preferred.lower()))
+                and row.get("china_any_qualified")):
+            return 0
     if row.get("china_any_qualified"):
         return 1
     return 2
@@ -1042,6 +1048,28 @@ def write_summary(out_dir: Path, rows, source_counts, seed_counts, started_at,
 # ---------------------------------------------------------------------------
 
 
+def china_pool(rows, limit):
+    """国内探测候选池：种子前 SEED_ROTATION_LIMIT 个必留，其余名额优先给新鲜源，最后补种子。"""
+    seeds = [row for row in rows if row.get("source") == "seed"]
+    seeds.sort(key=lambda row: row.get("seed_order") if row.get("seed_order") is not None else 99999)
+    fresh = [row for row in rows if row.get("source") != "seed"]
+    fresh.sort(key=lambda row: (
+        row.get("source_rank", 9),
+        row.get("latency") if row.get("latency") is not None else 9999.0,
+    ))
+    ordered = seeds[:SEED_ROTATION_LIMIT] + fresh + seeds[SEED_ROTATION_LIMIT:]
+    seen = set()
+    result = []
+    for row in ordered:
+        if row["ip"] in seen:
+            continue
+        seen.add(row["ip"])
+        result.append(row)
+        if len(result) >= limit:
+            break
+    return result
+
+
 def collect_source(name, func, version, source_counts, errors):
     try:
         rows = func()
@@ -1183,27 +1211,6 @@ def main(argv=None):
     if args.no_china_probe:
         log("已跳过 Globalping 国内实测")
     else:
-        def china_pool(rows, limit):
-            """种子前 20 必留，其余名额优先给新鲜国内源，最后补种子。"""
-            seeds = [row for row in rows if row.get("source") == "seed"]
-            seeds.sort(key=lambda row: row.get("seed_order") if row.get("seed_order") is not None else 99999)
-            fresh = [row for row in rows if row.get("source") != "seed"]
-            fresh.sort(key=lambda row: (
-                row.get("source_rank", 9),
-                row.get("latency") if row.get("latency") is not None else 9999.0,
-            ))
-            ordered = seeds[:20] + fresh + seeds[20:]
-            seen = set()
-            result = []
-            for row in ordered:
-                if row["ip"] in seen:
-                    continue
-                seen.add(row["ip"])
-                result.append(row)
-                if len(result) >= limit:
-                    break
-            return result
-
         china_stats = {}
         for version, pool, budget in (
             (4, china_pool(v4_rows, args.china_pool_v4), args.china_budget_v4),

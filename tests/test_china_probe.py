@@ -121,6 +121,25 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual([row["seed_order"] for row in targets[:20]], list(range(20)))
         self.assertTrue(all(row.get("seed_order") is None for row in targets[20:]))
 
+    def test_extended_seeds_rotate_with_fresh_sources(self):
+        rows = []
+        records = []
+        for order in range(40):
+            ip = "10.0.0.{}".format(order)
+            rows.append({"ip": ip, "seed_order": order, "source_rank": 0, "latency": None})
+            record = sample("p", 100, at="2026-12-17T00:00:00+00:00" if order < 20
+                            else "2026-12-10T00:00:00+00:00")
+            record["ip"] = ip
+            records.append(record)
+        for index in range(50):
+            rows.append({"ip": "10.0.1.{}".format(index), "source_rank": 1, "latency": 50.0})
+        targets = cp._select_targets(rows, records, 24)
+        self.assertEqual(len(targets), 24)
+        seed_orders = [row["seed_order"] for row in targets if row.get("seed_order") is not None]
+        fresh_rows = [row for row in targets if row.get("seed_order") is None]
+        self.assertEqual(seed_orders, list(range(20, 28)))
+        self.assertEqual(len(fresh_rows), 16)
+
     def test_compact_keeps_latest_per_probe(self):
         records = [
             sample("a", 100, at="2026-11-27T00:00:00+00:00"),

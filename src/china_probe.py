@@ -8,8 +8,9 @@ eyeball-network 探针上访问 ``https://www.cloudflare.com/cdn-cgi/trace``，
 - 同一运营商至少 2 个不同探针成功；
 - 该运营商 TCP RTT 中位数 <= 300ms。
 
-历史证据保留 7 天，每轮只探测预算内最久未测的 IP，避免重复消耗额度。
-没有 Globalping 额度时不会阻塞主流程，直接使用已有历史或源数据。
+历史证据保留 7 天，每轮优先测新种子和未测过的源候选，并按比例轮换复测
+种子保护池（前 SEED_ROTATION_LIMIT 个种子），避免重复消耗额度。没有
+Globalping 额度时不会阻塞主流程，直接使用已有历史或源数据。
 
 参考：Globalping API（https://globalping.io/docs/api.globalping.io），
 以及 cmliu/edgetunnel 生态里「分运营商验证」的思路。
@@ -50,6 +51,7 @@ KEEP_HOURS = 168          # 国内证据有效期：7 天
 MIN_PROBES_PER_ISP = 2    # 同一运营商至少 2 个不同探针
 MAX_RTT_MS = 300.0        # 运营商 TCP RTT 中位数上限
 MAX_RECORDS = 6000        # 历史记录上限，防止仓库无限膨胀
+SEED_ROTATION_LIMIT = 40  # 种子保护池：除前 20 主力外，旧种子也入池并轮换复测
 DEFAULT_BUDGET_V4 = 24
 DEFAULT_BUDGET_V6 = 8
 DEFAULT_TIMEOUT = 30.0
@@ -289,7 +291,14 @@ def _rtt(row: dict, carrier: str):
 
 
 def _select_targets(rows: list, records: list, budget: int):
-    """优先：从未测过的种子前 20 -> 从未测过的源候选 -> 其余；同组内按源排序。"""
+    """选择本轮探测目标。
+
+    预算分配：
+    1. 从未测过的种子前 20 优先验证（新加入的主力种子立即实测）；
+    2. 至少 1/3 预算留给种子保护池（前 SEED_ROTATION_LIMIT 个种子，最久未测优先），
+       让被挤出前 20 的旧种子也能轮换复测，不会被源源不断的新鲜源候选饿死；
+    3. 其余预算给新鲜源候选（未测过优先），不够再回填种子池与更靠后的种子。
+    """
     last_tested = {}
     for record in records:
         ip = str(record.get("ip") or "")
@@ -298,24 +307,68 @@ def _select_targets(rows: list, records: list, budget: int):
             last_tested[ip] = at
     oldest = datetime.min.replace(tzinfo=timezone.utc)
 
-    def key(row):
-        seed_order = row.get("seed_order")
-        if seed_order is not None and seed_order < 20:
-            tier = 0
-        elif seed_order is None:
-            tier = 1
-        else:
-            tier = 2
+    def seed_key(row):
         return (
             last_tested.get(row["ip"], oldest),
-            tier,
-            seed_order if seed_order is not None else 99999,
+            row.get("seed_order") if row.get("seed_order") is not None else 99999,
+            row["ip"],
+        )
+
+    def fresh_key(row):
+        return (
+            last_tested.get(row["ip"], oldest),
             row.get("source_rank", 9),
             row.get("latency") if row.get("latency") is not None else 9999.0,
             row["ip"],
         )
 
-    return sorted(rows, key=key)[:budget]
+    urgent = []
+    rotation = []
+    fresh = []
+    tail = []
+    for row in rows:
+        order = row.get("seed_order")
+        if order is None:
+            fresh.append(row)
+        elif order < 20 and row["ip"] not in last_tested:
+            urgent.append(row)
+        elif order < SEED_ROTATION_LIMIT:
+            rotation.append(row)
+        else:
+            tail.append(row)
+    urgent.sort(key=seed_key)
+    rotation.sort(key=seed_key)
+    fresh.sort(key=fresh_key)
+    tail.sort(key=seed_key)
+
+    selected = []
+    seen = set()
+
+    def take(candidates, limit):
+        for row in candidates:
+            if len(selected) >= limit or row["ip"] in seen:
+                continue
+            seen.add(row["ip"])
+            selected.append(row)
+        return selected
+
+    take(urgent, budget)
+    if len(selected) >= budget:
+        return selected[:budget]
+
+    # 种子保护池至少拿到 1/3 总预算（新主力种子已占用的名额算在内）。
+    seed_quota = max(budget // 3, len(selected))
+    reserve = min(len(rotation), seed_quota - len(selected))
+    take(rotation[:reserve], budget)
+    rotation = rotation[reserve:]
+
+    if len(selected) < budget:
+        take(fresh, budget)
+    if len(selected) < budget:
+        take(rotation, budget)
+    if len(selected) < budget:
+        take(tail, budget)
+    return selected[:budget]
 
 
 def _budget_for(version: int, requested: int):
