@@ -293,16 +293,25 @@ def _carrier_qualified(row: dict, carrier: str) -> bool:
     return bool((row.get("china_carrier_qualified") or {}).get(carrier))
 
 
-def recovery_candidates(history_path: Path, version=None, now=None):
-    """返回 7 天历史里至少有一个运营商实测合格的 IP。
+def recovery_candidates(history_path: Path, version=None, now=None, max_age_hours=None):
+    """返回历史（默认 7 天，可用 ``max_age_hours`` 收窄）里至少有一个运营商实测合格的 IP。
 
-    ``version`` 为 4 或 6 时只返回对应协议。结果按 IP 排序，每项包含
-    ``ip``、``colo``（合格线路中较快探针的落地）、``carriers``（合格运营商）
-    和 ``last_at``（最近一次记录时间），供托管扫描构建恢复池。
+    ``version`` 为 4 或 6 时只返回对应协议；``max_age_hours`` 不为空时只使用
+    最近该小时数内的探针记录，避免恢复临近过期的陈旧证据。结果按 IP 排序，
+    每项包含 ``ip``、``colo``（合格线路中较快探针的落地）、``carriers``、
+    ``qualified_count``、``best_rtt_ms`` 和 ``last_at``（最近一次记录时间）。
     """
     now = now or datetime.now(timezone.utc)
     history = _load_history(Path(history_path))
     records = _fresh_records(history, now)
+    if max_age_hours is not None:
+        cutoff = now - timedelta(hours=max_age_hours)
+        recent = []
+        for record in records:
+            at = _parse_time(record.get("at", ""))
+            if at is not None and at >= cutoff:
+                recent.append(record)
+        records = recent
     by_ip = {}
     for record in records:
         ip = str(record.get("ip") or "").strip()
@@ -339,6 +348,8 @@ def recovery_candidates(history_path: Path, version=None, now=None):
             "ip": addr.compressed,
             "colo": (best[1] if best and best[1] else ""),
             "carriers": qualified,
+            "qualified_count": len(qualified),
+            "best_rtt_ms": round(best[0], 2) if best and best[0] < 999999.0 else None,
             "last_at": max(str(sample.get("at") or "") for sample in samples),
         })
     result.sort(key=lambda item: item["ip"])

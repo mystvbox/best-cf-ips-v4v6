@@ -43,6 +43,9 @@ from china_probe import (
 )
 
 DEFAULT_COUNTS = (20, 50, 100)
+# 恢复池每轮最多注入的候选数：只够补位/轮换，避免把 7 天历史全量倒进订阅。
+DEFAULT_RECOVERY_LIMIT_V4 = 10
+DEFAULT_RECOVERY_LIMIT_V6 = 5
 BEIJING = timezone(timedelta(hours=8))
 
 WETEST_URLS = {
@@ -452,14 +455,40 @@ def parse_seed(path: Path, version: int):
     return rows
 
 
-def load_recovery_rows(history_path: Path, version: int, existing_ips, now=None):
-    """从 7 天历史恢复曾实测合格、但当前种子和源都已消失的 IP。"""
+def _iso_timestamp(value) -> float:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def load_recovery_rows(history_path: Path, version: int, existing_ips, now=None, limit=None):
+    """从 7 天历史里恢复少量最强候选，避免把历史全量倒进输出。
+
+    按合格运营商数、最近验证时间、RTT 排序后取前 ``limit`` 条
+    （默认 v4 10 / v6 5）；超过 96 小时的历史证据仍由复测调度按轮换刷新。
+    """
     existing_ips = set(existing_ips or ())
-    rows = []
+    if limit is None:
+        limit = DEFAULT_RECOVERY_LIMIT_V4 if version == 4 else DEFAULT_RECOVERY_LIMIT_V6
+    limit = max(0, int(limit))
+    if limit == 0:
+        return []
+    items = []
     for item in recovery_candidates(history_path, version=version, now=now):
         ip = str(item.get("ip") or "")
         if not ip or ip in existing_ips:
             continue
+        items.append(item)
+    items.sort(key=lambda item: (
+        -int(item.get("qualified_count") or len(item.get("carriers") or [])),
+        -_iso_timestamp(item.get("last_at") or ""),
+        item.get("best_rtt_ms") if item.get("best_rtt_ms") is not None else 999999.0,
+        item["ip"],
+    ))
+    rows = []
+    for item in items[:limit]:
+        ip = str(item["ip"])
         carriers = list(item.get("carriers") or [])
         row = make_row(
             ip=ip,
@@ -1317,7 +1346,8 @@ def main(argv=None):
             for row in v4_rows:
                 row["runner_ok"] = -1
 
-    # 历史恢复池：7 天内曾在中国探针实测合格、但当前种子和新鲜源已不再包含的 IP。
+    # 历史恢复池：7 天内曾在中国探针实测合格、但当前种子和新鲜源已不再包含的
+    # 少量候选；每轮按合格运营商数/最近验证时间/RTT 限量注入，避免历史全量写进订阅。
     existing_ips = {row["ip"] for row in merged}
     recovered_total = 0
     for version, target_rows in ((4, v4_rows), (6, v6_rows)):
@@ -1326,7 +1356,7 @@ def main(argv=None):
         if recovered:
             target_rows.extend(recovered)
             recovered_total += len(recovered)
-            log("历史恢复 IPv{}: {} 条（7 天内实测合格）".format(version, len(recovered)))
+            log("历史恢复 IPv{}: {} 条（7 天内实测合格，限量取优）".format(version, len(recovered)))
     if recovered_total:
         source_counts["recovery"] = recovered_total
 

@@ -7,7 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -272,6 +272,30 @@ class SelectionTest(unittest.TestCase):
             self.assertEqual(v4[0]["last_at"], "2026-12-16T01:00:00+00:00")
             v6 = cp.recovery_candidates(path, version=6, now=now)
             self.assertEqual([item["ip"] for item in v6], ["2606:4700::1"])
+
+    def test_recovery_candidates_max_age_filters_stale_evidence(self):
+        now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+        records = []
+        for at, colo in ((now - timedelta(hours=2), "SJC"), (now - timedelta(hours=1), "SJC")):
+            records.append({"ip": "104.16.0.1", "isp": "CT", "probe_key": at.isoformat(),
+                            "ok": True, "rtt_ms": 80.0, "colo": colo, "at": at.isoformat()})
+        for at in (now - timedelta(hours=2), now - timedelta(hours=1)):
+            records.append({"ip": "104.16.0.1", "isp": "CU", "probe_key": at.isoformat(),
+                            "ok": True, "rtt_ms": 120.0, "colo": "LAX", "at": at.isoformat()})
+        for at in (now - timedelta(hours=100), now - timedelta(hours=101)):
+            records.append({"ip": "104.16.0.2", "isp": "CT", "probe_key": at.isoformat(),
+                            "ok": True, "rtt_ms": 50.0, "colo": "HKG", "at": at.isoformat()})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history.json"
+            path.write_text(json.dumps({"records": records}), encoding="utf-8")
+            recent = cp.recovery_candidates(path, version=4, now=now, max_age_hours=96)
+            default = cp.recovery_candidates(path, version=4, now=now)
+        self.assertEqual([item["ip"] for item in recent], ["104.16.0.1"])
+        self.assertEqual(recent[0]["carriers"], ["CT", "CU"])
+        self.assertEqual(recent[0]["qualified_count"], 2)
+        self.assertEqual(recent[0]["best_rtt_ms"], 80.0)
+        self.assertEqual(recent[0]["colo"], "SJC")
+        self.assertEqual([item["ip"] for item in default], ["104.16.0.1", "104.16.0.2"])
 
     def test_compact_keeps_latest_per_probe(self):
         records = [

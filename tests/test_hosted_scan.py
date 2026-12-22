@@ -6,7 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -143,6 +143,58 @@ class RecoveryRowsTest(unittest.TestCase):
         self.assertEqual(row["version"], 4)
         self.assertEqual(row["carriers"], ["CU"])
         self.assertEqual(row["port"], 443)
+
+    def _add_ip(self, records, ip, carriers, when, rtt=100.0):
+        for carrier in carriers:
+            for suffix in ("a", "b"):
+                records.append({
+                    "ip": ip, "isp": carrier, "probe_key": carrier + suffix,
+                    "ok": True, "rtt_ms": rtt, "colo": "HKG",
+                    "at": when.isoformat(),
+                })
+
+    def test_load_recovery_rows_limits_and_prefers_strong_recent(self):
+        now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+        records = []
+        self._add_ip(records, "104.16.0.1", ("CU", "CT", "CM"), now - timedelta(hours=48))
+        self._add_ip(records, "104.16.0.2", ("CU", "CT", "CM"), now - timedelta(hours=2))
+        self._add_ip(records, "104.16.0.3", ("CU", "CT"), now - timedelta(minutes=30))
+        self._add_ip(records, "104.16.0.4", ("CU",), now - timedelta(minutes=10))
+        self._add_ip(records, "104.16.0.5", ("CU", "CT", "CM"), now - timedelta(hours=3))
+        self._add_ip(records, "104.16.0.6", ("CU", "CT", "CM"), now - timedelta(hours=100))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history-v4.json"
+            path.write_text(json.dumps({"records": records}), encoding="utf-8")
+            rows = hs.load_recovery_rows(path, 4, set(), now=now, limit=3)
+            rows_with_old = hs.load_recovery_rows(path, 4, set(), now=now, limit=4)
+            rows_zero = hs.load_recovery_rows(path, 4, set(), now=now, limit=0)
+        self.assertEqual(
+            [row["ip"] for row in rows],
+            ["104.16.0.2", "104.16.0.5", "104.16.0.1"],
+        )
+        # 超过 96 小时但仍在 7 天有效期内的候选可以被恢复，交给复测刷新。
+        self.assertEqual(
+            [row["ip"] for row in rows_with_old],
+            ["104.16.0.2", "104.16.0.5", "104.16.0.1", "104.16.0.6"],
+        )
+        self.assertEqual(rows_zero, [])
+
+    def test_load_recovery_rows_default_caps_per_family(self):
+        now = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+        records = []
+        for index in range(12):
+            self._add_ip(records, "104.16.1.{}".format(index + 1), ("CU",), now - timedelta(minutes=index))
+        for index in range(7):
+            self._add_ip(records, "2606:4700::{:x}".format(index + 1), ("CU",), now - timedelta(minutes=index))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history.json"
+            path.write_text(json.dumps({"records": records}), encoding="utf-8")
+            v4_rows = hs.load_recovery_rows(path, 4, set(), now=now)
+            v6_rows = hs.load_recovery_rows(path, 6, set(), now=now)
+        self.assertEqual(len(v4_rows), hs.DEFAULT_RECOVERY_LIMIT_V4)
+        self.assertEqual(len(v6_rows), hs.DEFAULT_RECOVERY_LIMIT_V6)
+        self.assertEqual(len(v4_rows), 10)
+        self.assertEqual(len(v6_rows), 5)
 
 
 class RankingCompetitionTest(unittest.TestCase):
