@@ -423,10 +423,10 @@
     <section class="notes" aria-labelledby="notes-title">
       <h2 id="notes-title">说明</h2>
       <ul>
-        <li>混合订阅有 top20 / top50 / top100 三档，数字越大包含越多。</li>
+        <li>混合订阅有 top20 / top50 / top100 三档，数字越大包含越多；按每 4 个 v4 插 1 个 v6 排列（top20 为 16 个 v4 + 4 个 v6）。</li>
         <li>电信、移动用户把 <code>china-cu.txt</code> 换成 <code>china-ct.txt</code> 或 <code>china-cm.txt</code>；联通和移动双网用户用 <code>china-cu-cm.txt</code>。</li>
         <li>cfnew 只支持一个链接；要双栈就用混合文件。</li>
-        <li><code>china-*</code> 只保留 Globalping 中国探针实测合格的 IP，数量少但更可信；本轮没有合格 IP 时会暂时为空。</li>
+        <li><code>china-*</code> 只保留 Globalping 中国探针实测合格的 IP，每协议最多 v4 50 / v6 25 条，v4 在前、v6 在后；联通列表优先 HKG/SJC 落点，LAX 靠后；本轮没有合格 IP 时会暂时为空。</li>
         <li>raw 链接访问不稳定时，可以改用 jsDelivr；它有几小时缓存。</li>
       </ul>
     </section>

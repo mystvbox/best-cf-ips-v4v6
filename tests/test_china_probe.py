@@ -47,11 +47,12 @@ def probe_item(
     }
 
 
-def sample(probe_key, rtt, ok=True, colo="HKG", at="2026-11-27T00:00:00+00:00"):
+def sample(probe_key, rtt, ok=True, colo="HKG", at="2026-11-27T00:00:00+00:00", total_ms=None):
     return {
         "probe_key": probe_key,
         "ok": ok,
         "rtt_ms": rtt,
+        "total_ms": total_ms,
         "colo": colo,
         "at": at,
     }
@@ -110,6 +111,22 @@ class CarrierStatusTest(unittest.TestCase):
         status = cp.carrier_status(samples)
         self.assertFalse(status["qualified"])
         self.assertEqual(status["success_probe_count"], 1)
+
+    def test_reports_http_total_and_rtt_spread(self):
+        status = cp.carrier_status([
+            sample("a", 100, colo="HKG", total_ms=500.0),
+            sample("b", 140, colo="SJC", total_ms=560.0),
+        ])
+        self.assertTrue(status["qualified"])
+        self.assertEqual(status["rtt_ms"], 120.0)
+        self.assertEqual(status["rtt_spread_ms"], 40.0)
+        self.assertEqual(status["total_ms"], 530.0)
+        self.assertEqual(status["colo"], "HKG")
+
+    def test_missing_total_ms_is_none(self):
+        status = cp.carrier_status([sample("a", 100), sample("b", 120)])
+        self.assertIsNone(status["total_ms"])
+        self.assertEqual(status["rtt_spread_ms"], 20.0)
 
 
 class TokenTest(unittest.TestCase):

@@ -50,7 +50,7 @@ https://raw.githubusercontent.com/mystvbox/best-cf-ips-v4v6/main/best-cf-ipv6-sc
 https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-top20.txt
 ```
 
-混合订阅有 `top20` / `top50` / `top100` 三档，数字越大包含越多。电信、移动把 `cu` 换成 `ct`、`cm`；联通和移动双网都要就选用 `china-cu-cm.txt`（两边都实测合格的交集）。
+混合订阅有 `top20` / `top50` / `top100` 三档，数字越大包含越多；输出按每 4 个 IPv4 插 1 个 IPv6 排列（top20 = 16 个 v4 + 4 个 v6），优先保留本机实测更快的 v4 头部。电信、移动把 `cu` 换成 `ct`、`cm`；联通和移动双网都要就选用 `china-cu-cm.txt`（两边都实测合格的交集）。
 
 > cfnew 只支持一个链接；要双栈就用混合文件。
 
@@ -61,12 +61,12 @@ https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-to
 | `best-cf-ip-scanned-top{20,50,100}.txt` | IPv4 + IPv6 混合 |
 | `best-cf-ipv4-scanned-top20.txt` | 仅 IPv4 |
 | `best-cf-ipv6-scanned-top20.txt` | 仅 IPv6 |
-| `china-{all,cu,ct,cm}.txt` | Globalping 中国探针实测合格，数量少但更可信 |
+| `china-{all,cu,ct,cm}.txt` | Globalping 中国探针实测合格，分档排序，v4 最多 50 / v6 最多 25 条 |
 | `china-cu-cm.txt` | 联通和移动都实测合格的交集，适合双网用户 |
 
 格式：IPv4 为 `IP:443#HK 🇭🇰`，IPv6 为 `[IP]:443#US 🇺🇸`。IPv6 必须带方括号。
 
-`china-*` 宁缺毋滥：本轮没有合格 IP 时写空列表，不沿用旧数据。
+`china-*` 宁缺毋滥：本轮没有合格 IP 时写空列表，不沿用旧数据。排序先按运营商实测落点分档（联通列表 HKG/SJC 优先、其他非 LAX 其次、LAX 最后；电信/移动列表 HKG > 亚洲/美西非 LAX > LAX > 其他），同档按 RTT > 源速度 > HTTP 总耗时 > 波动；同一文件内 v4 在前、v6 在后，每协议最多 v4 50 / v6 25 条。
 
 ## 更新机制
 
@@ -75,8 +75,8 @@ https://cdn.jsdelivr.net/gh/mystvbox/best-cf-ips-v4v6@main/best-cf-ip-scanned-to
 3. 对 IPv4 做 TCP + TLS + HTTP 可达性复验，只淘汰死 IP；
 4. 用 Globalping 中国电信/联通/移动 eyeball 探针复测候选：同一运营商至少 2 个不同探针成功、TCP RTT 中位数 ≤300ms 才算合格；任一运营商探针不足 2 个的候选优先补测；
 5. 7 天内曾实测合格、但当前源已消失的 IP 会进入恢复池：每轮只按「合格运营商数 > 最近验证时间 > RTT」取 IPv4 前 10 / IPv6 前 5 条参与补位和输出，不再把 7 天历史全量写进订阅；超过 96 小时的历史合格证据安排复测刷新；全部本地种子按「最久未测 + 本地顺序」分批轮换验证；
-6. 按「本机前 20 种子本地优先（实测不合格则让位）> 国内实测 > 线路 > colo > 延迟」排序输出；
-7. 额外生成 `china-cu-cm.txt`，只收录联通和移动都实测合格的地址（交集）。
+6. 按「本机前 20 种子本地优先（实测不合格则让位）> 国内实测 > 线路 > colo > 延迟」排序输出；混合订阅再按每 4 个 v4 插 1 个 v6 排列，避免走 LAX 的 v6 占掉一半头部位置；
+7. 额外生成 `china-cu-cm.txt`，只收录联通和移动都实测合格的地址（交集）；`china-*` 每种协议每轮最多输出 v4 50 / v6 25 条，v4 在前、v6 在后。
 
 `seed/` 保存了本机实测快照。每个协议前 20 个种子只要在国内探针实测合格（或还没测出失败）就保留本地顺序；优先线路要测满 2 个探针仍不合格才会让位给新鲜源或恢复池中实测合格的候选（恢复池每轮仅 v4 10 / v6 5 条，探针不足 2 个不算失败，会先补测）。这样本地网络实测结果仍是主导信号，同时头部也能被自动扫描改善。
 

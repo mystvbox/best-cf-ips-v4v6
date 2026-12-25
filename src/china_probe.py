@@ -258,7 +258,7 @@ def _compact_records(records: list):
 
 
 def carrier_status(samples: list):
-    """返回某运营商最近 2 个不同探针的 RTT 中位数、落地 colo 和合格状态。"""
+    """返回某运营商最近 2 个不同探针的 RTT 中位数、HTTP 总耗时、波动和合格状态。"""
     latest_by_probe = {}
     for sample in sorted(samples, key=lambda x: str(x.get("at") or ""), reverse=True):
         key = str(sample.get("probe_key") or "legacy")
@@ -270,7 +270,15 @@ def carrier_status(samples: list):
         for item in selected
         if item.get("ok") and item.get("rtt_ms") is not None
     ]
-    median_rtt = round(statistics.median([rtt for rtt, _ in successful]), 2) if successful else None
+    rtts = [rtt for rtt, _ in successful]
+    median_rtt = round(statistics.median(rtts), 2) if rtts else None
+    totals = [
+        float(item["total_ms"])
+        for item in selected
+        if item.get("ok") and item.get("total_ms") is not None
+    ]
+    median_total = round(statistics.median(totals), 2) if totals else None
+    rtt_spread = round(max(rtts) - min(rtts), 2) if len(rtts) >= 2 else (0.0 if rtts else None)
     # 用较快探针的落地作为该运营商的代表 colo。
     colo = ""
     if successful:
@@ -278,6 +286,8 @@ def carrier_status(samples: list):
         colo = fastest[1]
     return {
         "rtt_ms": median_rtt,
+        "total_ms": median_total,
+        "rtt_spread_ms": rtt_spread,
         "colo": colo,
         "probe_count": len(selected),
         "success_probe_count": len(successful),
@@ -678,6 +688,8 @@ def apply_china_probes(
             statuses[carrier] = status
             colos[carrier] = status["colo"]
             row["china_{}_rtt_ms".format(carrier.lower())] = status["rtt_ms"]
+            row["china_{}_total_ms".format(carrier.lower())] = status["total_ms"]
+            row["china_{}_rtt_spread_ms".format(carrier.lower())] = status["rtt_spread_ms"]
             row["china_{}_qualified".format(carrier.lower())] = status["qualified"]
             row["china_{}_tested".format(carrier.lower())] = status["probe_count"] > 0
             row["china_{}_probes".format(carrier.lower())] = status["probe_count"]

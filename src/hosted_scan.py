@@ -46,6 +46,12 @@ DEFAULT_COUNTS = (20, 50, 100)
 # 恢复池每轮最多注入的候选数：只够补位/轮换，避免把 7 天历史全量倒进订阅。
 DEFAULT_RECOVERY_LIMIT_V4 = 10
 DEFAULT_RECOVERY_LIMIT_V6 = 5
+# 国内实测订阅每轮每个协议最多输出条数，避免长尾种子稀释头部质量。
+DEFAULT_VERIFIED_LIMIT_V4 = 50
+DEFAULT_VERIFIED_LIMIT_V6 = 25
+# 主混合订阅里 v4 与 v6 的交替比例：本机联通线路 v4 落 SJC/HKG 明显快于
+# 走 LAX 的 v6，保留 v6 但降低占比（top20 = 16 v4 + 4 v6）。
+MIXED_V4_PER_V6 = 4
 BEIJING = timezone(timedelta(hours=8))
 
 WETEST_URLS = {
@@ -999,19 +1005,41 @@ def write_tier(path: Path, rows, count: int, colo_map, timestamp: str, family=No
     return path
 
 
-def alternate(v4_rows, v6_rows):
+def interleave_mixed(v4_rows, v6_rows, v4_per_v6: int = MIXED_V4_PER_V6):
+    """按比例混合 v4 / v6：每 ``v4_per_v6`` 个 v4 后插入 1 个 v6。
+
+    本机线路 v4 明显快于走 LAX 的 v6，v4 占多数可避免一半流量落到慢节点；
+    比例 <=1 时退化为严格交替（两种协议都保留）。
+    """
+    v4_rows = list(v4_rows)
+    v6_rows = list(v6_rows)
     merged = []
-    for index in range(max(len(v4_rows), len(v6_rows))):
-        if index < len(v4_rows):
-            merged.append(v4_rows[index])
-        if index < len(v6_rows):
-            merged.append(v6_rows[index])
+    if v4_per_v6 <= 1:
+        for index in range(max(len(v4_rows), len(v6_rows))):
+            if index < len(v4_rows):
+                merged.append(v4_rows[index])
+            if index < len(v6_rows):
+                merged.append(v6_rows[index])
+        return merged
+    v6_index = 0
+    for index, row in enumerate(v4_rows):
+        merged.append(row)
+        if (index + 1) % v4_per_v6 == 0 and v6_index < len(v6_rows):
+            merged.append(v6_rows[v6_index])
+            v6_index += 1
+    if v6_index < len(v6_rows):
+        merged.extend(v6_rows[v6_index:])
     return merged
+
+
+def alternate(v4_rows, v6_rows):
+    """严格 1:1 交替，保留给旧的调用方和单元测试使用。"""
+    return interleave_mixed(v4_rows, v6_rows, 1)
 
 
 def write_outputs(out_dir: Path, counts, v4_rows, v6_rows, colo_map, timestamp):
     written = []
-    merged = alternate(v4_rows, v6_rows)
+    merged = interleave_mixed(v4_rows, v6_rows)
     for n in counts:
         written.append(write_tier(out_dir / "best-cf-ip-scanned-top{}.txt".format(n), merged, n, colo_map, timestamp))
 
@@ -1022,24 +1050,77 @@ def write_outputs(out_dir: Path, counts, v4_rows, v6_rows, colo_map, timestamp):
     return [path for path in written if path]
 
 
-def _verified_rtt(row, carrier=""):
+US_WEST_NON_LAX_COLOS = US_WEST_COLOS - {"LAX"}
+
+
+def verified_colo_rank(colo: str, carrier: str = "") -> int:
+    """国内实测订阅的落点分档。
+
+    实测（本机联通）：联通探针落 SJC / HKG 时，本机落点与探针基本一致，
+    吞吐中位数 2.9 / 1.7 Mbps；探针落 LAX 时本机同样落 LAX，中位数只有
+    1.0 Mbps。因此联通列表把 HKG / SJC 放在第一档，其他非 LAX 落点第二档，
+    LAX 最后。电信 / 移动没有本机对照实测，按「HKG > 亚洲 / 美西非 LAX >
+    LAX > 其他远端」分档，避免 LAX 排到亚洲节点前。
+    """
+    colo = (colo or "").upper()
+    carrier = (carrier or "").upper()
+    if not colo:
+        return 4
+    if carrier == "CU":
+        if colo in ("HKG", "SJC"):
+            return 0
+        if colo == "LAX":
+            return 2
+        return 1
+    if colo == "HKG":
+        return 0
+    if colo in ASIA_COLOS or colo in US_WEST_NON_LAX_COLOS:
+        return 1
+    if colo == "LAX":
+        return 2
+    return 3
+
+
+def _single_carrier_quality_key(row, carrier: str):
+    prefix = "china_{}_".format(carrier.lower())
+    rtt = row.get(prefix + "rtt_ms")
+    total = row.get(prefix + "total_ms")
+    spread = row.get(prefix + "rtt_spread_ms")
+    colo = (row.get("china_colos") or {}).get(carrier, "")
+    if not colo and row.get(prefix + "qualified"):
+        # 兼容没有 china_colos 的旧行 / 精简测试行。
+        colo = row.get("colo") or ""
+    return (
+        verified_colo_rank(colo, carrier),
+        round(float(rtt), 2) if rtt is not None else 999999.0,
+        -float(row.get("speed_mbps") or 0.0),
+        round(float(total), 2) if total is not None else 999999.0,
+        round(float(spread), 2) if spread is not None else 999999.0,
+        row.get("latency") if row.get("latency") is not None else 9999.0,
+        row["ip"],
+    )
+
+
+def _verified_sort_key(row, carrier: str = ""):
+    """先按实测落点分档，再按运营商 RTT / 源速度 / HTTP 总耗时 / 波动排序。"""
     if carrier == "CU+CM":
-        values = [row.get("china_cu_rtt_ms"), row.get("china_cm_rtt_ms")]
-        values = [value for value in values if value is not None]
-        return max(values) if values else 999999
+        # 双网交集取两条线路里更差的一条：两边都要好才算好。
+        return max(
+            _single_carrier_quality_key(row, item)
+            for item in ("CU", "CM")
+        )
     if carrier:
-        value = row.get("china_{}_rtt_ms".format(carrier.lower()))
-        return value if value is not None else 999999
-    values = [
-        row.get("china_{}_rtt_ms".format(item.lower()))
-        for item in ("CU", "CT", "CM")
+        return _single_carrier_quality_key(row, carrier)
+    qualified = [
+        item for item in ("CU", "CT", "CM")
         if row.get("china_{}_qualified".format(item.lower()))
     ]
-    values = [value for value in values if value is not None]
-    return min(values) if values else 999999
+    if not qualified:
+        return _single_carrier_quality_key(row, "CU")
+    return min(_single_carrier_quality_key(row, item) for item in qualified)
 
 
-def _verified_subset(rows, carrier=""):
+def _verified_subset(rows, carrier: str = "", limit=None):
     if carrier == "CU+CM":
         selected = [
             row for row in rows
@@ -1049,19 +1130,21 @@ def _verified_subset(rows, carrier=""):
         selected = [row for row in rows if row.get("china_{}_qualified".format(carrier.lower()))]
     else:
         selected = [row for row in rows if row.get("china_any_qualified")]
-    return sorted(
-        selected,
-        key=lambda row: (
-            _verified_rtt(row, carrier),
-            -(row.get("speed_mbps") or 0),
-            row.get("latency") if row.get("latency") is not None else 9999,
-            row["ip"],
-        ),
-    )
+    ordered = sorted(selected, key=lambda row: _verified_sort_key(row, carrier))
+    if limit is not None:
+        ordered = ordered[: max(0, int(limit))]
+    return ordered
 
 
-def write_verified_outputs(out_dir: Path, v4_rows, v6_rows, colo_map, timestamp):
-    """输出只包含国内运营商实测合格 IP 的订阅（失败则清空，不沿用旧数据）。"""
+def write_verified_outputs(out_dir: Path, v4_rows, v6_rows, colo_map, timestamp,
+                           limit_v4=DEFAULT_VERIFIED_LIMIT_V4,
+                           limit_v6=DEFAULT_VERIFIED_LIMIT_V6):
+    """输出只包含国内运营商实测合格 IP 的订阅（失败则清空，不沿用旧数据）。
+
+    每种协议只保留质量最高的前若干条（默认 v4 50 / v6 25），并按 v4 在前、
+    v6 在后的顺序输出：本机联通线路 v4 明显快于走 LAX 的 v6，先给 v4 可让
+    只取前几条的客户端直接拿到快节点，同时仍然保留 v6 条目。
+    """
     written = []
     groups = (
         ("all", "", "任意运营商", ""),
@@ -1071,9 +1154,9 @@ def write_verified_outputs(out_dir: Path, v4_rows, v6_rows, colo_map, timestamp)
         ("cu-cm", "CU+CM", "联通+移动", ""),
     )
     for name, carrier, label, label_carrier in groups:
-        v4 = _verified_subset(v4_rows, carrier)
-        v6 = _verified_subset(v6_rows, carrier)
-        rows = alternate(v4, v6)
+        v4 = _verified_subset(v4_rows, carrier, limit_v4)
+        v6 = _verified_subset(v6_rows, carrier, limit_v6)
+        rows = list(v4) + list(v6)
         header = "# {} best cf ips verified on China {} at {}".format(len(rows), label, timestamp)
         content = [header] + [format_line(row, colo_map, label_carrier) for row in rows]
         path = out_dir / "china-{}.txt".format(name)
@@ -1100,6 +1183,8 @@ def write_diagnostics(out_dir: Path, rows, china_stats=None):
         "china_cu_tested", "china_ct_tested", "china_cm_tested",
         "china_cu_success_probes", "china_ct_success_probes", "china_cm_success_probes",
         "china_ct_rtt_ms", "china_cu_rtt_ms", "china_cm_rtt_ms",
+        "china_ct_total_ms", "china_cu_total_ms", "china_cm_total_ms",
+        "china_ct_rtt_spread_ms", "china_cu_rtt_spread_ms", "china_cm_rtt_spread_ms",
         "china_median_rtt_ms", "china_colo_ct", "china_colo_cu", "china_colo_cm",
         "quality_status",
     ]
@@ -1173,6 +1258,8 @@ def write_summary(out_dir: Path, rows, source_counts, seed_counts, started_at,
             "GitHub runner 在境外，runner 延迟只用于淘汰死 IP，不参与排序。",
             "seed/ 是本机扫描结果，每个协议前 20 个在合格时优先保留本地顺序；实测失败的种子让位给恢复池/新鲜源中的合格候选。",
             "国内实测历史保留 7 天；曾合格但当前源消失的 IP 会进入恢复池，全部本地种子参与轮换，不足 2 个探针的候选优先补测。",
+            "china-* 实测列表按运营商探针落点分档（联通列表 HKG/SJC 优先、LAX 靠后），同档按 RTT > 源速度 > HTTP 总耗时 > 波动；每种协议最多 v4 50 / v6 25 条，v4 在前、v6 在后。",
+            "best-cf-ip-scanned-top* 混合订阅按 4 个 v4 插 1 个 v6 输出，避免顶部一半条目都是走 LAX 的 v6；单协议文件仍按各自本地种子顺序。",
         ],
     }
     path = out_dir / "output" / "summary.json"
