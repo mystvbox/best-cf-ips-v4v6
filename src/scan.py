@@ -8,7 +8,8 @@ Cloudflare 优选 IP 扫描器（IPv4 + IPv6）
 2. 生成 Cloudflare 实测可用 IPv6 /48 段中的随机地址样本；
 3. 调用 XIU2/CloudflareSpeedTest 做 TCPing 延迟测速（-dd，只测延迟，不下载）；
 4. 对延迟最低的一批 IP 发 HTTPS 请求，从 /cdn-cgi/trace 读取 Cloudflare 边缘 colo；
-5. 用 Cloudflare 官方 colo 数据把 colo 映射成国家代码，生成带国旗的优选列表。
+5. 对入选候选追加 TLS/HTTP 复测轮次，用中位数与波动降低单次测量噪声（参考 ahang39/router、SamNet-dev/cfray 的分阶段复测思路）；
+6. 用 Cloudflare 官方 colo 数据把 colo 映射成国家代码，生成带国旗的优选列表。
 
 输出格式兼容 Cmliu/edgetunnel、byJoey/cfnew：
     104.18.34.38:443#SG 🇸🇬
@@ -31,13 +32,15 @@ import re
 import shutil
 import socket
 import ssl
+import statistics
 import subprocess
 import sys
 import tarfile
 import time
 import urllib.request
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +57,8 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 DEFAULT_COUNTS = (20, 50, 100, 200, 400)
+# 混合订阅每 4 个 IPv4 插 1 个 IPv6，与托管扫描输出保持一致。
+MIXED_V4_PER_V6 = 4
 
 # TLS 排序时的 colo 偏好：亚洲节点优先，美西次之，其他更后。
 # 惩罚值不是硬门槛，只是让“TLS 略慢但落地 HKG/SIN”的 IP 有机会排到前面。
@@ -486,7 +491,83 @@ def fetch_colo(ip: str, timeout: float):
     return None, None
 
 
-def enrich(rows, need: int, workers: int, timeout: float, colo_map):
+def _finalize_confirmation(item, tls_samples, colos, attempts):
+    """写入复测结果：TLS 耗时取中位数，colo 取多数票（平票保留首次结果）。"""
+    item["tls_attempts"] = attempts
+    item["tls_rounds"] = len(tls_samples)
+    if tls_samples:
+        item["tls_ms"] = round(statistics.median(tls_samples), 1)
+        item["tls_spread_ms"] = (
+            round(max(tls_samples) - min(tls_samples), 1)
+            if len(tls_samples) >= 2 else 0.0
+        )
+    else:
+        item["tls_ms"] = None
+        item["tls_spread_ms"] = None
+    counts = Counter(colo for colo in colos if colo)
+    if counts:
+        # Counter 保持首次出现顺序，因此票数相同时仍保留首轮 colo。
+        item["colo"] = counts.most_common(1)[0][0]
+
+
+def _confirm_entry(item, rounds, timeout):
+    tls_samples = []
+    if item.get("tls_ms") is not None:
+        tls_samples.append(float(item["tls_ms"]))
+    colos = [item.get("colo") or ""]
+    attempts = 1
+    for _ in range(rounds):
+        attempts += 1
+        try:
+            colo, elapsed = fetch_colo(item["ip"], timeout)
+        except Exception:  # noqa: BLE001 - 单次复测失败不能影响其它候选
+            colo, elapsed = None, None
+        if colo:
+            colos.append(colo)
+        if elapsed is not None:
+            tls_samples.append(float(elapsed))
+    _finalize_confirmation(item, tls_samples, colos, attempts)
+    return item
+
+
+def confirm_entries(entries, rounds=0, workers=24, timeout=3.0):
+    """对已识别 colo 的候选追加 TLS/HTTP 复测，降低单次测量噪声。
+
+    参照 ahang39/router 的“初筛后多轮复测”和 SamNet-dev/cfray 的渐进式测速：
+    只对通过初筛的候选追加 ``rounds`` 轮请求，TLS 耗时取所有成功轮次的中位数，
+    波动取极差，colo 取多数票。默认 1 轮（共 2 次观测）；传 0 关闭。
+    """
+    entries = list(entries)
+    if not entries:
+        return []
+    rounds = max(0, int(rounds))
+    # 先写入单轮默认值，保证复测异常时条目仍可排序和输出。
+    for item in entries:
+        tls_samples = [float(item["tls_ms"])] if item.get("tls_ms") is not None else []
+        _finalize_confirmation(item, tls_samples, [item.get("colo") or ""], 1)
+    if rounds <= 0:
+        return entries
+
+    log("TLS/HTTP 稳定性复测: {} 条候选，追加 {} 轮，{} 线程".format(
+        len(entries), rounds, workers))
+    completed = 0
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as executor:
+        futures = {
+            executor.submit(_confirm_entry, item, rounds, timeout): item
+            for item in entries
+        }
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except Exception as exc:  # noqa: BLE001
+                warn("复测异常（{}）: {}".format(type(exc).__name__, exc))
+            completed += 1
+            if completed % 100 == 0 or completed == len(entries):
+                log("TLS 复测进度: {}/{}".format(completed, len(entries)))
+    return entries
+
+
+def enrich(rows, need: int, workers: int, timeout: float, colo_map, confirm_rounds: int = 1):
     good = []
     failed = 0
     pos = 0
@@ -515,16 +596,24 @@ def enrich(rows, need: int, workers: int, timeout: float, colo_map):
                 "colo 识别失败率过高，请检查本机能否访问 {}:443".format(TRACE_HOST)
             )
 
+    # 对通过初筛的候选追加复测；用中位数压低偶发慢握手，波动只作同耗时兜底。
+    confirm_entries(good, confirm_rounds or 0, workers, timeout)
+
     # TCPing 只测 SYN-ACK；真正影响 edgetunnel 的是 TLS 握手 + HTTP 首包。
     # 这里用 colo 探测时顺带测到的耗时排序，避免“TCPing 快但 TLS 慢”的 IP 占据头部。
     def sort_key(item):
         tls_ms = item.get("tls_ms")
+        spread = item.get("tls_spread_ms")
         if tls_ms is None:
-            return (1, 99999.0, 99999.0, item.get("delay", 99999.0), item.get("loss", 1.0))
+            return (
+                1, 99999.0, 99999.0, 99999.0,
+                item.get("delay", 99999.0), item.get("loss", 1.0),
+            )
         return (
             0,
             tls_ms + colo_penalty(item.get("colo", "")),
             tls_ms,
+            spread if spread is not None else 99999.0,
             item.get("delay", 99999.0),
             item.get("loss", 1.0),
         )
@@ -554,6 +643,32 @@ def write_tier(path: Path, header: str, entries, ports):
     content = [header] + format_entries(entries, ports)
     path.write_text("\n".join(content) + "\n", encoding="utf-8", newline="\n")
     log("已写入 {}（{} 条）".format(path.name, len(entries)))
+
+
+def interleave_mixed(v4_entries, v6_entries, v4_per_v6: int = MIXED_V4_PER_V6):
+    """按比例混合 v4 / v6：每 ``v4_per_v6`` 个 v4 后插入 1 个 v6。
+
+    与托管扫描 ``best-cf-ip-scanned-top*`` 保持一致；比例 <=1 时严格交替。
+    """
+    v4_entries = list(v4_entries)
+    v6_entries = list(v6_entries)
+    merged = []
+    if v4_per_v6 <= 1:
+        for index in range(max(len(v4_entries), len(v6_entries))):
+            if index < len(v4_entries):
+                merged.append(v4_entries[index])
+            if index < len(v6_entries):
+                merged.append(v6_entries[index])
+        return merged
+    v6_index = 0
+    for index, row in enumerate(v4_entries):
+        merged.append(row)
+        if (index + 1) % v4_per_v6 == 0 and v6_index < len(v6_entries):
+            merged.append(v6_entries[v6_index])
+            v6_index += 1
+    if v6_index < len(v6_entries):
+        merged.extend(v6_entries[v6_index:])
+    return merged
 
 
 def write_outputs(out_dir: Path, counts, v4_entries, v6_entries, ports, timestamp):
@@ -586,14 +701,9 @@ def write_outputs(out_dir: Path, counts, v4_entries, v6_entries, ports, timestam
             )
             written.append(path)
 
-    # 混合文件按 v4/v6 交替，保证订阅里两种协议都有；
-    # 各自内部已经按 TLS + colo 偏好排序。
-    merged = []
-    for index in range(max(len(v4_entries), len(v6_entries))):
-        if index < len(v4_entries):
-            merged.append(v4_entries[index])
-        if index < len(v6_entries):
-            merged.append(v6_entries[index])
+    # 混合文件按每 4 个 v4 插 1 个 v6，保证订阅里两种协议都有；
+    # 各自内部已经按 TLS/colo 复测结果排序，v4 优先避免慢速 v6 占据头部。
+    merged = interleave_mixed(v4_entries, v6_entries)
     if merged:
         for n in counts:
             subset = merged[:n]
@@ -634,12 +744,17 @@ def write_diagnostics(work_dir: Path, v4_entries, v6_entries):
     path = work_dir / "scan-result.csv"
     with path.open("w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.writer(fh)
-        writer.writerow(["family", "ip", "delay_ms", "tls_ms", "loss", "colo", "country"])
+        writer.writerow([
+            "family", "ip", "delay_ms", "tls_ms", "tls_rounds", "tls_attempts",
+            "tls_spread_ms", "loss", "colo", "country",
+        ])
         for family, entries in (("v4", v4_entries), ("v6", v6_entries)):
             for item in entries:
                 writer.writerow([
                     family, item["ip"], "{:.2f}".format(item["delay"]),
-                    item.get("tls_ms", ""), "{:.2f}".format(item["loss"]),
+                    item.get("tls_ms", ""), item.get("tls_rounds", ""),
+                    item.get("tls_attempts", ""), item.get("tls_spread_ms", ""),
+                    "{:.2f}".format(item["loss"]),
                     item.get("colo", ""), item.get("country", ""),
                 ])
     log("诊断结果: {}".format(path))
@@ -665,6 +780,8 @@ def parse_args(argv=None):
                         help="识别 colo 的 IP 数量，至少为最大档位（默认 500）")
     parser.add_argument("--colo-workers", type=int, default=24, help="colo 识别并发（默认 24）")
     parser.add_argument("--colo-timeout", type=float, default=3.0, help="单次 colo 请求超时秒数")
+    parser.add_argument("--confirm-rounds", type=int, default=1,
+                        help="入围候选追加的 TLS/HTTP 复测轮数（默认 1，共 2 次取中位数；0 关闭）")
     parser.add_argument("--out-dir", default=str(ROOT), help="输出目录（默认仓库根目录）")
     parser.add_argument("--work-dir", default=str(ROOT / "work"), help="临时文件目录")
     parser.add_argument("--update-seed", action="store_true",
@@ -697,6 +814,8 @@ def parse_args(argv=None):
         parser.error("--ports 必须是逗号分隔的端口")
     if not args.ports:
         parser.error("--ports 不能为空")
+    if args.confirm_rounds < 0:
+        parser.error("--confirm-rounds 不能为负数")
     if args.enrich < args.counts[-1]:
         args.enrich = args.counts[-1]
     return args
@@ -729,7 +848,8 @@ def main(argv=None):
                 ]
             else:
                 v4_entries = enrich(rows, args.enrich, args.colo_workers,
-                                    args.colo_timeout, colo_map)
+                                    args.colo_timeout, colo_map,
+                                    confirm_rounds=args.confirm_rounds)
         except Exception as exc:
             warn("IPv4 扫描失败: {}".format(exc))
 
@@ -749,7 +869,8 @@ def main(argv=None):
                 ]
             else:
                 v6_entries = enrich(rows, args.enrich, args.colo_workers,
-                                    args.colo_timeout, colo_map)
+                                    args.colo_timeout, colo_map,
+                                    confirm_rounds=args.confirm_rounds)
         except Exception as exc:
             warn("IPv6 扫描失败: {}".format(exc))
 

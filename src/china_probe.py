@@ -2,7 +2,7 @@
 
 对候选 IP 发起 Globalping HTTP 测量，在 CN 电信 / 联通 / 移动的
 eyeball-network 探针上访问 ``https://www.cloudflare.com/cdn-cgi/trace``，
-记录每个运营商的 TCP RTT 和实际落地 colo。
+记录每个运营商的 TCP RTT、TLS/TTFB/下载耗时和实际落地 colo。
 
 合格规则：
 - 同一运营商至少 2 个不同探针成功；
@@ -132,8 +132,26 @@ def _parse_time(value: str):
         return None
 
 
+def _timing_ms(value):
+    """把 Globalping timings 字段统一成非负毫秒；非法/缺失返回 None。"""
+    if value is None:
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    if value < 0:
+        return None
+    return round(value, 2)
+
+
 def parse_probe_result(item: dict):
-    """把 Globalping 的单探针结果转成历史记录；非中国运营商返回 None。"""
+    """把 Globalping 的单探针结果转成历史记录；非中国运营商返回 None。
+
+    Globalping HTTP 测量会返回 ``tcp`` / ``tls`` / ``firstByte`` / ``download`` /
+    ``total`` 分层耗时。本项目保留 TCP RTT、TLS 握手、TTFB
+    （TCP + TLS + firstByte）、下载耗时和 HTTP 总耗时，供诊断与同档排序使用。
+    """
     probe = item.get("probe") or {}
     result = item.get("result") or {}
     try:
@@ -158,14 +176,21 @@ def parse_probe_result(item: dict):
         line.startswith("colo=") for line in body.splitlines()
     )
     timings = result.get("timings") or {}
-    tcp_ms = timings.get("tcp")
-    total_ms = timings.get("total")
+    tcp_ms = _timing_ms(timings.get("tcp"))
+    total_ms = _timing_ms(timings.get("total"))
+    tls_ms = _timing_ms(timings.get("tls"))
+    first_byte_ms = _timing_ms(timings.get("firstByte"))
+    download_ms = _timing_ms(timings.get("download"))
     ok = (
         result.get("status") == "finished"
         and 200 <= status_code < 400
         and trace_ok
         and tcp_ms is not None
     )
+    ttfb_ms = None
+    if ok and tls_ms is not None and first_byte_ms is not None:
+        # TTFB = 建连 + TLS 握手 + 等待首字节（不含下载响应体）。
+        ttfb_ms = round(tcp_ms + tls_ms + first_byte_ms, 2)
     colo = ""
     for line in body.splitlines():
         if line.startswith("colo="):
@@ -189,8 +214,11 @@ def parse_probe_result(item: dict):
     return {
         "isp": isp,
         "ok": bool(ok),
-        "rtt_ms": round(float(tcp_ms), 2) if ok else None,
-        "total_ms": round(float(total_ms), 2) if ok and total_ms is not None else None,
+        "rtt_ms": tcp_ms if ok else None,
+        "total_ms": total_ms if ok else None,
+        "tls_ms": tls_ms if ok else None,
+        "ttfb_ms": ttfb_ms if ok else None,
+        "download_ms": download_ms if ok else None,
         "colo": colo,
         "status_code": status_code,
         "asn": asn,
@@ -238,7 +266,11 @@ def _fresh_records(history: dict, now: datetime):
 
 
 def _compact_records(records: list):
-    """同一 IP + 运营商 + 探针只保留最新一条，避免历史文件无限膨胀。"""
+    """同一 IP + 运营商 + 探针只保留最新一条，并按时间倒序返回。
+
+    最新的证据排前面，写入历史时 ``[:MAX_RECORDS]`` 截断会先丢掉最旧记录，
+    不会因为字典插入顺序误删近期复测过的探针。
+    """
     latest = {}
     for row in records:
         key = (
@@ -249,7 +281,12 @@ def _compact_records(records: list):
         current = latest.get(key)
         if current is None or str(row.get("at") or "") > str(current.get("at") or ""):
             latest[key] = row
-    return list(latest.values())
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+
+    def at_key(row):
+        return _parse_time(row.get("at", "")) or oldest
+
+    return sorted(latest.values(), key=at_key, reverse=True)
 
 
 # ---------------------------------------------------------------------------
@@ -257,8 +294,23 @@ def _compact_records(records: list):
 # ---------------------------------------------------------------------------
 
 
+def _median_metric(samples, key):
+    values = []
+    for sample in samples:
+        if not sample.get("ok"):
+            continue
+        value = sample.get(key)
+        if value is None:
+            continue
+        try:
+            values.append(float(value))
+        except (TypeError, ValueError):
+            continue
+    return round(statistics.median(values), 2) if values else None
+
+
 def carrier_status(samples: list):
-    """返回某运营商最近 2 个不同探针的 RTT 中位数、HTTP 总耗时、波动和合格状态。"""
+    """返回某运营商最近 2 个不同探针的 RTT 中位数、分层耗时、波动和合格状态。"""
     latest_by_probe = {}
     for sample in sorted(samples, key=lambda x: str(x.get("at") or ""), reverse=True):
         key = str(sample.get("probe_key") or "legacy")
@@ -287,6 +339,9 @@ def carrier_status(samples: list):
     return {
         "rtt_ms": median_rtt,
         "total_ms": median_total,
+        "tls_ms": _median_metric(selected, "tls_ms"),
+        "ttfb_ms": _median_metric(selected, "ttfb_ms"),
+        "download_ms": _median_metric(selected, "download_ms"),
         "rtt_spread_ms": rtt_spread,
         "colo": colo,
         "probe_count": len(selected),
@@ -689,6 +744,9 @@ def apply_china_probes(
             colos[carrier] = status["colo"]
             row["china_{}_rtt_ms".format(carrier.lower())] = status["rtt_ms"]
             row["china_{}_total_ms".format(carrier.lower())] = status["total_ms"]
+            row["china_{}_tls_ms".format(carrier.lower())] = status["tls_ms"]
+            row["china_{}_ttfb_ms".format(carrier.lower())] = status["ttfb_ms"]
+            row["china_{}_download_ms".format(carrier.lower())] = status["download_ms"]
             row["china_{}_rtt_spread_ms".format(carrier.lower())] = status["rtt_spread_ms"]
             row["china_{}_qualified".format(carrier.lower())] = status["qualified"]
             row["china_{}_tested".format(carrier.lower())] = status["probe_count"] > 0

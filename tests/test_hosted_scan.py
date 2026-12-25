@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import sys
 import tempfile
@@ -362,6 +363,14 @@ class VerifiedOutputTest(unittest.TestCase):
         ordered = hs._verified_subset([slow_total, fast_total], "CU")
         self.assertEqual([row["ip"] for row in ordered], ["104.16.0.2", "104.16.0.1"])
 
+    def test_quality_tiebreak_uses_ttfb_after_total(self):
+        slow_ttfb = self._row("104.16.0.1", colo="HKG", rtt=180.0, total=600.0)
+        slow_ttfb["china_cu_ttfb_ms"] = 520.0
+        fast_ttfb = self._row("104.16.0.2", colo="HKG", rtt=180.0, total=600.0)
+        fast_ttfb["china_cu_ttfb_ms"] = 320.0
+        ordered = hs._verified_subset([slow_ttfb, fast_ttfb], "CU")
+        self.assertEqual([row["ip"] for row in ordered], ["104.16.0.2", "104.16.0.1"])
+
     def test_cu_other_non_lax_colos_rank_above_lax(self):
         # 本机实测 FRA 落点 2.70 Mbps，快于 LAX 中位数 0.93；同档不同 colo 靠 LAX 仍排后。
         lax = self._row("104.16.0.1", colo="LAX", rtt=150.0)
@@ -413,6 +422,22 @@ class VerifiedOutputTest(unittest.TestCase):
         self.assertEqual(merged[0]["ip"], "v4-0")
         self.assertEqual(merged[4]["ip"], "v6-0")
         self.assertEqual(len(merged), 60)
+
+    def test_diagnostics_include_layered_china_timings(self):
+        row = self._row("104.16.0.1", colo="SJC", rtt=160.0, total=520.0)
+        row["china_cu_tls_ms"] = 45.0
+        row["china_cu_ttfb_ms"] = 205.0
+        row["china_cu_download_ms"] = 315.0
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(hs, "log"):
+                path = hs.write_diagnostics(
+                    Path(tmp), [row], {"v4": {"budget": 1}})
+            with path.open(encoding="utf-8", newline="") as handle:
+                records = list(csv.DictReader(handle))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["china_cu_tls_ms"], "45.0")
+        self.assertEqual(records[0]["china_cu_ttfb_ms"], "205.0")
+        self.assertEqual(records[0]["china_cu_download_ms"], "315.0")
 
 
 class SeedLiveRankTest(unittest.TestCase):

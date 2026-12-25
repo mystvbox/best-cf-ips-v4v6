@@ -26,11 +26,13 @@ from pathlib import Path
 # 复用本机扫描器里的 colo 映射、国旗、日志和 HTTP 工具
 from scan import (
     DATA,
+    MIXED_V4_PER_V6,
     ROOT,
     SSL_CTX,
     USER_AGENT,
     flag_emoji,
     http_get,
+    interleave_mixed,
     load_colo_map,
     log,
     read_text,
@@ -49,9 +51,8 @@ DEFAULT_RECOVERY_LIMIT_V6 = 5
 # 国内实测订阅每轮每个协议最多输出条数，避免长尾种子稀释头部质量。
 DEFAULT_VERIFIED_LIMIT_V4 = 50
 DEFAULT_VERIFIED_LIMIT_V6 = 25
-# 主混合订阅里 v4 与 v6 的交替比例：本机联通线路 v4 落 SJC/HKG 明显快于
-# 走 LAX 的 v6，保留 v6 但降低占比（top20 = 16 v4 + 4 v6）。
-MIXED_V4_PER_V6 = 4
+# 混合订阅 v4: v6 比例由 scan.MIXED_V4_PER_V6 提供（本机联通线路 v4 落
+# SJC/HKG 明显快于走 LAX 的 v6；top20 = 16 v4 + 4 v6）。
 BEIJING = timezone(timedelta(hours=8))
 
 WETEST_URLS = {
@@ -1005,33 +1006,6 @@ def write_tier(path: Path, rows, count: int, colo_map, timestamp: str, family=No
     return path
 
 
-def interleave_mixed(v4_rows, v6_rows, v4_per_v6: int = MIXED_V4_PER_V6):
-    """按比例混合 v4 / v6：每 ``v4_per_v6`` 个 v4 后插入 1 个 v6。
-
-    本机线路 v4 明显快于走 LAX 的 v6，v4 占多数可避免一半流量落到慢节点；
-    比例 <=1 时退化为严格交替（两种协议都保留）。
-    """
-    v4_rows = list(v4_rows)
-    v6_rows = list(v6_rows)
-    merged = []
-    if v4_per_v6 <= 1:
-        for index in range(max(len(v4_rows), len(v6_rows))):
-            if index < len(v4_rows):
-                merged.append(v4_rows[index])
-            if index < len(v6_rows):
-                merged.append(v6_rows[index])
-        return merged
-    v6_index = 0
-    for index, row in enumerate(v4_rows):
-        merged.append(row)
-        if (index + 1) % v4_per_v6 == 0 and v6_index < len(v6_rows):
-            merged.append(v6_rows[v6_index])
-            v6_index += 1
-    if v6_index < len(v6_rows):
-        merged.extend(v6_rows[v6_index:])
-    return merged
-
-
 def alternate(v4_rows, v6_rows):
     """严格 1:1 交替，保留给旧的调用方和单元测试使用。"""
     return interleave_mixed(v4_rows, v6_rows, 1)
@@ -1085,6 +1059,7 @@ def _single_carrier_quality_key(row, carrier: str):
     prefix = "china_{}_".format(carrier.lower())
     rtt = row.get(prefix + "rtt_ms")
     total = row.get(prefix + "total_ms")
+    ttfb = row.get(prefix + "ttfb_ms")
     spread = row.get(prefix + "rtt_spread_ms")
     colo = (row.get("china_colos") or {}).get(carrier, "")
     if not colo and row.get(prefix + "qualified"):
@@ -1095,6 +1070,7 @@ def _single_carrier_quality_key(row, carrier: str):
         round(float(rtt), 2) if rtt is not None else 999999.0,
         -float(row.get("speed_mbps") or 0.0),
         round(float(total), 2) if total is not None else 999999.0,
+        round(float(ttfb), 2) if ttfb is not None else 999999.0,
         round(float(spread), 2) if spread is not None else 999999.0,
         row.get("latency") if row.get("latency") is not None else 9999.0,
         row["ip"],
@@ -1102,7 +1078,7 @@ def _single_carrier_quality_key(row, carrier: str):
 
 
 def _verified_sort_key(row, carrier: str = ""):
-    """先按实测落点分档，再按运营商 RTT / 源速度 / HTTP 总耗时 / 波动排序。"""
+    """先按实测落点分档，再按运营商 RTT / 源速度 / 总耗时 / TTFB / 波动排序。"""
     if carrier == "CU+CM":
         # 双网交集取两条线路里更差的一条：两边都要好才算好。
         return max(
@@ -1184,6 +1160,9 @@ def write_diagnostics(out_dir: Path, rows, china_stats=None):
         "china_cu_success_probes", "china_ct_success_probes", "china_cm_success_probes",
         "china_ct_rtt_ms", "china_cu_rtt_ms", "china_cm_rtt_ms",
         "china_ct_total_ms", "china_cu_total_ms", "china_cm_total_ms",
+        "china_ct_tls_ms", "china_cu_tls_ms", "china_cm_tls_ms",
+        "china_ct_ttfb_ms", "china_cu_ttfb_ms", "china_cm_ttfb_ms",
+        "china_ct_download_ms", "china_cu_download_ms", "china_cm_download_ms",
         "china_ct_rtt_spread_ms", "china_cu_rtt_spread_ms", "china_cm_rtt_spread_ms",
         "china_median_rtt_ms", "china_colo_ct", "china_colo_cu", "china_colo_cm",
         "quality_status",
@@ -1258,8 +1237,8 @@ def write_summary(out_dir: Path, rows, source_counts, seed_counts, started_at,
             "GitHub runner 在境外，runner 延迟只用于淘汰死 IP，不参与排序。",
             "seed/ 是本机扫描结果，每个协议前 20 个在合格时优先保留本地顺序；实测失败的种子让位给恢复池/新鲜源中的合格候选。",
             "国内实测历史保留 7 天；曾合格但当前源消失的 IP 会进入恢复池，全部本地种子参与轮换，不足 2 个探针的候选优先补测。",
-            "china-* 实测列表按运营商探针落点分档（联通列表 HKG/SJC 优先、LAX 靠后），同档按 RTT > 源速度 > HTTP 总耗时 > 波动；每种协议最多 v4 50 / v6 25 条，v4 在前、v6 在后。",
-            "best-cf-ip-scanned-top* 混合订阅按 4 个 v4 插 1 个 v6 输出，避免顶部一半条目都是走 LAX 的 v6；单协议文件仍按各自本地种子顺序。",
+            "china-* 实测列表按运营商探针落点分档（联通列表 HKG/SJC 优先、LAX 靠后），同档按 RTT > 源速度 > HTTP 总耗时 > TTFB > 波动；诊断同时记录 TLS/TTFB/下载耗时。每种协议最多 v4 50 / v6 25 条，v4 在前、v6 在后。",
+            "best-cf-ip-scanned-top* 混合订阅按 4 个 v4 插 1 个 v6 输出（本机扫描与托管扫描一致），避免顶部一半条目都是走 LAX 的 v6；单协议文件仍按各自本地种子顺序。",
         ],
     }
     path = out_dir / "output" / "summary.json"

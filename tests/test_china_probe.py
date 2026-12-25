@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -47,8 +49,9 @@ def probe_item(
     }
 
 
-def sample(probe_key, rtt, ok=True, colo="HKG", at="2026-11-27T00:00:00+00:00", total_ms=None):
-    return {
+def sample(probe_key, rtt, ok=True, colo="HKG", at="2026-11-27T00:00:00+00:00",
+           total_ms=None, **extra):
+    item = {
         "probe_key": probe_key,
         "ok": ok,
         "rtt_ms": rtt,
@@ -56,6 +59,8 @@ def sample(probe_key, rtt, ok=True, colo="HKG", at="2026-11-27T00:00:00+00:00", 
         "colo": colo,
         "at": at,
     }
+    item.update(extra)
+    return item
 
 
 class ParseProbeResultTest(unittest.TestCase):
@@ -85,6 +90,41 @@ class ParseProbeResultTest(unittest.TestCase):
         self.assertIsNone(cp.parse_probe_result(
             probe_item(asn=13335, country="US", network="Cloudflare")
         ))
+
+    def test_extracts_layered_http_timings(self):
+        item = probe_item(tcp=80.0)
+        item["result"]["timings"] = {
+            "dns": None,
+            "tcp": 80.0,
+            "tls": 40.0,
+            "firstByte": 30.0,
+            "download": 10.0,
+            "total": 160.0,
+        }
+        parsed = cp.parse_probe_result(item)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["rtt_ms"], 80.0)
+        self.assertEqual(parsed["tls_ms"], 40.0)
+        self.assertEqual(parsed["ttfb_ms"], 150.0)
+        self.assertEqual(parsed["download_ms"], 10.0)
+        self.assertEqual(parsed["total_ms"], 160.0)
+
+    def test_layered_timings_are_none_when_missing_or_failed(self):
+        legacy = cp.parse_probe_result(probe_item())
+        self.assertIsNone(legacy["tls_ms"])
+        self.assertIsNone(legacy["ttfb_ms"])
+        self.assertIsNone(legacy["download_ms"])
+        item = probe_item(status_code=403, body="error code: 1034\n")
+        item["result"]["timings"] = {
+            "tcp": 60.0, "tls": 30.0, "firstByte": 20.0,
+            "download": 5.0, "total": 115.0,
+        }
+        failed = cp.parse_probe_result(item)
+        self.assertFalse(failed["ok"])
+        self.assertIsNone(failed["rtt_ms"])
+        self.assertIsNone(failed["tls_ms"])
+        self.assertIsNone(failed["ttfb_ms"])
+        self.assertIsNone(failed["download_ms"])
 
 
 class CarrierStatusTest(unittest.TestCase):
@@ -127,6 +167,90 @@ class CarrierStatusTest(unittest.TestCase):
         status = cp.carrier_status([sample("a", 100), sample("b", 120)])
         self.assertIsNone(status["total_ms"])
         self.assertEqual(status["rtt_spread_ms"], 20.0)
+        self.assertIsNone(status["tls_ms"])
+        self.assertIsNone(status["ttfb_ms"])
+        self.assertIsNone(status["download_ms"])
+
+    def test_reports_layered_http_timing_medians(self):
+        status = cp.carrier_status([
+            sample("a", 100, total_ms=500.0, tls_ms=40.0,
+                   ttfb_ms=180.0, download_ms=320.0),
+            sample("b", 140, total_ms=560.0, tls_ms=60.0,
+                   ttfb_ms=210.0, download_ms=350.0),
+        ])
+        self.assertTrue(status["qualified"])
+        self.assertEqual(status["total_ms"], 530.0)
+        self.assertEqual(status["tls_ms"], 50.0)
+        self.assertEqual(status["ttfb_ms"], 195.0)
+        self.assertEqual(status["download_ms"], 335.0)
+
+    def test_layered_metrics_ignore_failed_latest_probe(self):
+        samples = [
+            sample("a", 100, total_ms=500.0, tls_ms=40.0,
+                   ttfb_ms=180.0, download_ms=320.0),
+            sample("b", 120, total_ms=540.0, tls_ms=50.0,
+                   ttfb_ms=200.0, download_ms=340.0,
+                   at="2026-11-27T00:00:00+00:00"),
+            sample("b", None, ok=False, total_ms=None, tls_ms=999.0,
+                   ttfb_ms=999.0, download_ms=999.0,
+                   at="2026-11-27T01:00:00+00:00"),
+        ]
+        status = cp.carrier_status(samples)
+        self.assertFalse(status["qualified"])
+        self.assertEqual(status["tls_ms"], 40.0)
+        self.assertEqual(status["ttfb_ms"], 180.0)
+        self.assertEqual(status["download_ms"], 320.0)
+
+
+class ApplyChinaProbesTest(unittest.TestCase):
+    def _probe(self, asn, network, tcp, tls, first_byte, download):
+        item = probe_item(asn=asn, network=network, tcp=tcp)
+        item["probe"]["city"] = network
+        item["result"]["timings"] = {
+            "dns": None,
+            "tcp": tcp,
+            "tls": tls,
+            "firstByte": first_byte,
+            "download": download,
+            "total": tcp + tls + first_byte + download,
+        }
+        return item
+
+    def test_apply_backfills_layered_metrics_and_history(self):
+        results = [
+            self._probe(4837, "Unicom-A", 100.0, 40.0, 30.0, 10.0),
+            self._probe(4837, "Unicom-B", 120.0, 50.0, 40.0, 20.0),
+            self._probe(4134, "Telecom-A", 80.0, 30.0, 20.0, 5.0),
+            self._probe(4134, "Telecom-B", 90.0, 35.0, 25.0, 8.0),
+            self._probe(9808, "Mobile-A", 150.0, 60.0, 50.0, 30.0),
+            self._probe(9808, "Mobile-B", 160.0, 65.0, 55.0, 35.0),
+        ]
+        rows = [{"ip": "104.16.0.1", "source_rank": 1, "seed_order": None}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history.json"
+            with mock.patch.object(cp, "_budget_for", return_value=(1, None)), \
+                    mock.patch.object(cp, "_create_measurement", return_value={"id": "m1"}), \
+                    mock.patch.object(cp, "_wait_measurement", return_value={"results": results}), \
+                    redirect_stdout(io.StringIO()):
+                stats = cp.apply_china_probes(rows, path, 4, budget=1)
+            history = json.loads(path.read_text(encoding="utf-8"))
+            record = history["records"][0]
+        row = rows[0]
+        self.assertEqual(stats["probed"], 1)
+        self.assertEqual(stats["qualified"], {"CT": 1, "CU": 1, "CM": 1})
+        self.assertTrue(row["china_cu_qualified"])
+        self.assertTrue(row["china_cu_cm_qualified"])
+        self.assertEqual(row["china_cu_rtt_ms"], 110.0)
+        self.assertEqual(row["china_cu_tls_ms"], 45.0)
+        self.assertEqual(row["china_cu_ttfb_ms"], 190.0)
+        self.assertEqual(row["china_cu_download_ms"], 15.0)
+        self.assertEqual(row["china_cu_total_ms"], 205.0)
+        self.assertEqual(row["china_cu_rtt_spread_ms"], 20.0)
+        self.assertEqual(len(history["records"]), 6)
+        self.assertEqual(history["records"][0]["ip"], "104.16.0.1")
+        self.assertIn("tls_ms", record)
+        self.assertIn("ttfb_ms", record)
+        self.assertIn("download_ms", record)
 
 
 class TokenTest(unittest.TestCase):
@@ -327,6 +451,20 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(len(compacted), 2)
         latest = [row for row in compacted if row["probe_key"] == "a"][0]
         self.assertEqual(latest["rtt_ms"], 90)
+        # 按时间倒序返回，MAX_RECORDS 截断时优先保留更新的证据。
+        self.assertEqual([row["probe_key"] for row in compacted], ["a", "b"])
+
+    def test_compact_truncation_keeps_newest_evidence(self):
+        records = []
+        for hour in range(5):
+            records.append({
+                "ip": "104.16.0.1", "isp": "CU", "probe_key": "p{}".format(hour),
+                "ok": True, "rtt_ms": 100.0, "at": "2026-12-16T0{}:00:00+00:00".format(hour),
+            })
+        # 模拟一条很早写入、最近刚复测的记录：更新后应排到最前。
+        records[0]["at"] = "2026-12-16T09:00:00+00:00"
+        compacted = cp._compact_records(records)[:3]
+        self.assertEqual([row["probe_key"] for row in compacted], ["p0", "p4", "p3"])
 
 
 if __name__ == "__main__":
